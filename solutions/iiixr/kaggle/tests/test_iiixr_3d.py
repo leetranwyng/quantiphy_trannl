@@ -67,6 +67,99 @@ class ThreeDTests(unittest.TestCase):
         self.assertEqual([call.kwargs["frame_index"] for call in log.call_args_list], [1, 2, 3])
         self.assertEqual(log.call_args.kwargs["backend"], "hf-bnb")
 
+    def test_molmo_skips_vision_backbone_from_4bit_byte_quantization(self):
+        import torch
+        from PIL import Image
+        from transformers import AutoModelForImageTextToText
+        from transformers.integrations.bitsandbytes import should_convert_module
+
+        patterns = list(trace.MOLMO_SKIP_MODULES)
+        # Vision backbone & LM head must NEVER be quantized to uint8 Params4bit
+        self.assertFalse(should_convert_module("model.vision_backbone.image_vit.patch_embedding", patterns))
+        self.assertFalse(should_convert_module("model.vision_backbone.image_pooling_2d.wq", patterns))
+        self.assertFalse(should_convert_module("model.vision_backbone.image_projector.w1", patterns))
+        self.assertFalse(should_convert_module("lm_head", patterns))
+        # LLM decoder layers MUST still be quantized to 4-bit NF4 so Molmo2-8B fits on a 15 GiB T4
+        self.assertTrue(should_convert_module("model.transformer.blocks.0.self_attn.q_proj", patterns))
+        self.assertTrue(should_convert_module("model.transformer.blocks.27.mlp.up_proj", patterns))
+
+        class MiniVisionBackbone(torch.nn.Module):
+            def __init__(self, quantize_patch_to_byte=False):
+                super().__init__()
+                self.patch_embedding = torch.nn.Linear(12, 8)
+                if quantize_patch_to_byte:
+                    self.patch_embedding.weight = torch.nn.Parameter(
+                        torch.ones((8, 12), dtype=torch.uint8), requires_grad=False
+                    )
+                self.attention_norm = torch.nn.LayerNorm(8)
+
+            @property
+            def dtype(self):
+                return self.patch_embedding.weight.dtype
+
+            def forward(self, pixel_values):
+                # Mirrors modeling_molmo2.py casting images to vision_backbone.dtype before LayerNorm
+                x = pixel_values.to(self.dtype)
+                if x.dtype != torch.uint8:
+                    x = self.patch_embedding(x)
+                return self.attention_norm(x)
+
+        class MiniMolmoModel(torch.nn.Module):
+            def __init__(self, quantize_patch_to_byte=False):
+                super().__init__()
+                self.device = torch.device("cpu")
+                self.model = torch.nn.Module()
+                self.model.vision_backbone = MiniVisionBackbone(quantize_patch_to_byte=quantize_patch_to_byte)
+
+            def generate(self, **kwargs):
+                # Run LayerNorm in float32 on CPU after verifying vision_backbone.dtype is float16 (never uint8 Byte)
+                assert kwargs["pixel_values"].dtype == torch.float16
+                assert kwargs["input_ids"].dtype == torch.long
+                assert kwargs["image_masks"].dtype == torch.bool
+                assert self.model.vision_backbone.dtype == torch.float16
+                _ = self.model.vision_backbone.to(torch.float32)(kwargs["pixel_values"].float())
+                self.model.vision_backbone.to(torch.float16)
+                return torch.cat([kwargs["input_ids"], torch.tensor([[99]], dtype=torch.long)], dim=1)
+
+        class DummyProc:
+            tokenizer = SimpleNamespace(decode=lambda ids, skip_special_tokens=True: '<points coords="1 0500 0500">ball</points>')
+
+            def apply_chat_template(self, messages, **kwargs):
+                return {
+                    "input_ids": torch.tensor([[10, 11, 12]], dtype=torch.long),
+                    "pixel_values": torch.randn(1, 4, 12, dtype=torch.float32),
+                    "image_masks": torch.ones(1, 4, dtype=torch.bool),
+                }
+
+        # 1. Confirm uint8 ('Byte') input into layer_norm raises NotImplementedError, and Molmo.__init__ rejects uint8 vision weights
+        with self.assertRaisesRegex(NotImplementedError, "LayerNormKernelImpl.*Byte"):
+            torch.nn.functional.layer_norm(torch.ones(1, 4, 8, dtype=torch.uint8), [8])
+
+        with (
+            patch.object(trace.Molmo, "load_processor", return_value=DummyProc()),
+            patch.object(AutoModelForImageTextToText, "from_pretrained", return_value=MiniMolmoModel(quantize_patch_to_byte=True)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "vision_backbone was quantized to uint8"):
+                trace.Molmo("mock-molmo-dir")
+
+        # 2. Confirm skipped vision_backbone passes quantization config, enforces float16 dtype, and points cleanly
+        captured_kwargs = {}
+
+        def fake_from_pretrained(_path, **kwargs):
+            captured_kwargs.update(kwargs)
+            return MiniMolmoModel(quantize_patch_to_byte=False)
+
+        with (
+            patch.object(trace.Molmo, "load_processor", return_value=DummyProc()),
+            patch.object(AutoModelForImageTextToText, "from_pretrained", side_effect=fake_from_pretrained),
+        ):
+            molmo = trace.Molmo("mock-molmo-dir")
+            resp = molmo.point(Image.new("RGB", (64, 64)), "Point to the ball.")
+
+        self.assertEqual(captured_kwargs["quantization_config"].llm_int8_skip_modules, list(trace.MOLMO_SKIP_MODULES))
+        self.assertEqual(molmo.model.model.vision_backbone.dtype, torch.float16)
+        self.assertIn("0500", resp)
+
     def run_molmo_fixture(self, reason, asset_error=""):
         (self.root / "preds").mkdir(exist_ok=True)
         (self.root / "geo/out").mkdir(parents=True, exist_ok=True)

@@ -92,6 +92,9 @@ class SamplingParams(SimpleNamespace):
     pass
 
 
+MOLMO_SKIP_MODULES = ("model.vision_backbone", "vision_backbone", "lm_head", "model.transformer.ff_out", "ff_out")
+
+
 class Molmo:
     """Run a single pointing prompt at a time on the worker's assigned GPU."""
 
@@ -101,12 +104,26 @@ class Molmo:
 
         print(f"Molmo Transformers {__version__}", flush=True)
         self.processor = self.load_processor(model)
+        quant = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            llm_int8_skip_modules=list(MOLMO_SKIP_MODULES),
+        )
         self.model = AutoModelForImageTextToText.from_pretrained(
             model, trust_remote_code=True, local_files_only=True, dtype=torch.float16,
             device_map={"": 0}, attn_implementation="sdpa",
-            quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                                 bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16),
+            quantization_config=quant,
         ).eval()
+        vision = getattr(self.model, "vision_backbone", None) or getattr(
+            getattr(self.model, "model", None), "vision_backbone", None
+        )
+        if vision is not None:
+            if any(param.dtype == torch.uint8 for param in vision.parameters()):
+                raise RuntimeError("Molmo vision_backbone was quantized to uint8; check llm_int8_skip_modules")
+            if getattr(vision, "dtype", None) != torch.float16:
+                vision.to(dtype=torch.float16)
 
     @staticmethod
     def load_processor(model):
@@ -124,7 +141,15 @@ class Molmo:
     def point(self, image, prompt):
         import torch
 
-        inputs = self.point_inputs(self.processor, image, prompt).to(self.model.device, dtype=torch.float16)
+        raw_inputs = self.point_inputs(self.processor, image, prompt)
+        inputs = {
+            key: (
+                val.to(device=self.model.device, dtype=torch.float16)
+                if isinstance(val, torch.Tensor) and torch.is_floating_point(val)
+                else (val.to(device=self.model.device) if isinstance(val, torch.Tensor) else val)
+            )
+            for key, val in raw_inputs.items()
+        }
         with torch.inference_mode():
             output = self.model.generate(**inputs, do_sample=False, max_new_tokens=96)
         return self.processor.tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
