@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import csv
 import importlib.metadata
+import importlib.util
 import json
 import os
 import shlex
@@ -159,8 +160,11 @@ def model_assets(args):
         config = {"repo_id": repo_id, "revision": rev, "alias": alias, "available": False}
         snapshots[key] = config
         try:
-            if key == "molmo" and args.molmo == "disabled":
-                raise RuntimeError("Enable --molmo vllm-bnb with a compatible vLLM installation")
+            if key == "molmo":
+                if args.molmo == "disabled":
+                    raise RuntimeError("Molmo explicitly disabled")
+                if args.molmo == "vllm-bnb" and importlib.util.find_spec("vllm") is None:
+                    raise RuntimeError("vLLM is not installed; use --molmo hf-bnb on Kaggle T4")
             mounted = args.models_dir / alias / rev if args.models_dir else None
             path = mounted if mounted and mounted.is_dir() else Path(snapshot_download(
                 repo_id, revision=rev, cache_dir=args.cache / "hf-models", max_workers=2,
@@ -361,7 +365,8 @@ def main(argv=None):
     parser.add_argument("--caw-tar", type=Path)
     parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--models-local-only", action="store_true")
-    parser.add_argument("--molmo", choices=("disabled", "vllm-bnb"), default="disabled")
+    parser.add_argument("--molmo", choices=("disabled", "hf-bnb", "vllm-bnb"),
+                        help="default: hf-bnb for fresh runs, disabled for replay")
     parser.add_argument("--allow-other-gpu", action="store_true")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--checkpoint-seconds", type=int, default=600)
@@ -369,6 +374,8 @@ def main(argv=None):
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--merge", type=Path, nargs="+")
     args = parser.parse_args(argv)
+    if args.molmo is None:
+        args.molmo = "hf-bnb" if args.mode == "fresh" else "disabled"
     for field in ("output", "cache", "dataset_dir", "caw_tar", "models_dir", "resume"):
         if (value := getattr(args, field)) is not None:
             setattr(args, field, value.resolve())

@@ -92,6 +92,34 @@ class SamplingParams(SimpleNamespace):
     pass
 
 
+class Molmo:
+    """Run a single pointing prompt at a time on the worker's assigned GPU."""
+
+    def __init__(self, model):
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
+
+        self.processor = AutoProcessor.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+        self.model = AutoModelForImageTextToText.from_pretrained(
+            model, trust_remote_code=True, local_files_only=True, dtype=torch.float16,
+            device_map={"": 0}, attn_implementation="sdpa",
+            quantization_config=BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                 bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16),
+        ).eval()
+
+    def point(self, image, prompt):
+        import torch
+
+        messages = [{"role": "user", "content": [{"type": "image", "image": image},
+                                                  {"type": "text", "text": prompt}]}]
+        inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                                    return_tensors="pt", return_dict=True)
+        inputs = inputs.to(self.model.device, dtype=torch.float16)
+        with torch.inference_mode():
+            output = self.model.generate(**inputs, do_sample=False, max_new_tokens=96)
+        return self.processor.tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+
 class Qwen:
     """Preserve upstream prompts and frame order while bounding video prefill memory."""
 

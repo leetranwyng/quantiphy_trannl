@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -22,6 +23,41 @@ class ThreeDTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+
+    def test_molmo_skips_empty_requests_and_preserves_asset_error(self):
+        self.run_molmo_fixture("other", asset_error="weights unavailable")
+        self.assertEqual((self.root / "geo/out/molmoground_val.jsonl").read_text(), "")
+        with self.assertRaisesRegex(RuntimeError, "hf-bnb assets unavailable: weights unavailable.*captured_0013.*slope"):
+            self.run_molmo_fixture("target_no_track", asset_error="weights unavailable")
+
+    def test_molmo_hf_points_keep_upstream_coordinates_and_trace(self):
+        with patch.object(trace, "Molmo") as backend, patch.object(trace, "log") as log:
+            backend.return_value.point.return_value = '<points coords="1 0250 0500">slope</points>'
+            self.run_molmo_fixture("target_no_track")
+        backend.assert_called_once_with(f"{self.root}/models/Molmo2-8B")
+        self.assertEqual([call.args[1] for call in backend.return_value.point.call_args_list], ["Point to the slope."] * 3)
+        output = self.root / "geo/out/molmoground_val.jsonl"
+        self.assertEqual([json.loads(line)["points"] for line in output.read_text().splitlines()], [[[5.0, 5.0]]] * 3)
+        self.assertEqual([call.kwargs["frame_index"] for call in log.call_args_list], [1, 2, 3])
+        self.assertEqual(log.call_args.kwargs["backend"], "hf-bnb")
+
+    def run_molmo_fixture(self, reason, asset_error=""):
+        (self.root / "preds").mkdir(exist_ok=True)
+        (self.root / "geo/out").mkdir(parents=True, exist_ok=True)
+        (self.root / "preds/val_geo_v4ntrj5pbsrng_d_vw_raw.csv").write_text(
+            f"Unnamed: 0,meas_why\n1,{reason}\n", encoding="utf-8")
+        (self.root / worker.PARSE).write_text(json.dumps({"id": 1, "video_id": "captured_0013",
+                                                         "target": {"phrase": "slope"}}) + "\n", encoding="utf-8")
+        name = "geo/molmo_ground.py"
+        script = REPO_ROOT / "solutions/iiixr/upstream" / name
+        source = worker.adapt(name, script.read_text(encoding="utf-8"))
+        mocks = {"qp_common": SimpleNamespace(load_split=lambda _split: SimpleNamespace(
+                     video_id=["captured_0013"], video_path=["captured_0013.mp4"])),
+                 "track_common": SimpleNamespace(load_video=lambda _path: np.zeros((5, 10, 20, 3), dtype=np.uint8))}
+        env = {"QP_ROOT": str(self.root), "IIIXR_MOLMO": "hf-bnb", "IIIXR_MOLMO_ASSET_ERROR": asset_error}
+        with (patch.dict(os.environ, env), patch.dict(sys.modules, mocks), patch.object(sys, "argv", [str(script)]),
+              patch.object(sys, "path", sys.path.copy()), patch.object(trace, "identify")):
+            exec(compile(source, str(script), "exec"), {"__name__": "__main__", "__file__": str(script)})
 
     def test_pinned_replay_and_paired_clip(self):
         inputs, provenance, _ = data.resolve_inputs(None, self.root, False)

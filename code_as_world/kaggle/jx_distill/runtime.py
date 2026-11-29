@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+import functools
+import os
+import re
+from pathlib import Path
+
+import cv2
+import numpy as np
+from jinja2 import Template
+
+from code_as_world import evaluation as upstream
+from code_as_world.kaggle.artifacts import read_json, sha256
+
+from .common import FPS, FRAMES, MODEL, MODEL_REV, MODEL_SHA, PIXELS, finite, git_commit
+
+TARGETS = {"q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj",
+           "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"}
+TIME = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:seconds?\b|s\b)(?!\s*\^)", re.I)
+
+
+def prepared(path):
+    info = read_json(path / "prepare.json")
+    if info["commit"] != git_commit():
+        raise ValueError("Manifest and current checkout must use the same Git commit")
+    for name, expected in info["files"].items():
+        if sha256(path / name) != expected:
+            raise ValueError(f"Prepared file changed: {name}")
+    return info
+
+
+def runtime():
+    import torch
+    import torch.distributed as dist
+
+    world, rank, local = (int(os.environ[key]) for key in ("WORLD_SIZE", "RANK", "LOCAL_RANK"))
+    if world != 2 or torch.cuda.device_count() != 2:
+        raise ValueError("Launch with torchrun --standalone --nproc-per-node=2 and two visible GPUs")
+    cv2.setNumThreads(1)
+    torch.set_num_threads(1)
+    torch.cuda.set_device(local)
+    dist.init_process_group("nccl")
+    return rank, local, torch.device(f"cuda:{local}")
+
+
+def model_snapshot(cache):
+    from huggingface_hub import snapshot_download
+
+    model_path = Path(snapshot_download(MODEL, revision=MODEL_REV, local_dir=cache / "model"))
+    if sha256(model_path / "model.safetensors") != MODEL_SHA:
+        raise ValueError("CAW-4B weights failed checksum")
+    return model_path
+
+
+def load_model(path, local_rank, train):
+    import torch
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
+
+    quant = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+                               bnb_4bit_compute_dtype=torch.float16, llm_int8_skip_modules=["visual", "lm_head"])
+    processor = AutoProcessor.from_pretrained(path)
+    model = AutoModelForImageTextToText.from_pretrained(path, dtype=torch.float16, device_map={"": local_rank},
+                                                       quantization_config=quant, attn_implementation="sdpa")
+    model.requires_grad_(False)
+    if train:
+        names = sorted(name for name, _ in model.named_modules()
+                       if name.startswith("model.language_model.layers.") and name.rsplit(".", 1)[1] in TARGETS)
+        if len(names) != 248 or {name.rsplit(".", 1)[1] for name in names} != TARGETS:
+            raise ValueError(f"Unexpected CAW LoRA modules ({len(names)}): {names}")
+        model.config.use_cache = False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
+                                                 task_type="CAUSAL_LM", target_modules=names,
+                                                 revision=MODEL_REV))
+        trainable = [(name, param) for name, param in model.named_parameters() if param.requires_grad]
+        if len(trainable) != 496 or any(".language_model." not in name or "lora_" not in name for name, _ in trainable):
+            raise ValueError("Unexpected trainable parameters in CAW")
+        return model, processor, names
+    return model.eval(), processor
+
+
+def frame_indices(count, fps, times):
+    # Spread the capped sample over the entire clip and retain requested instants.
+    wanted = min(FRAMES, max(2, int(count / fps * FPS) // 2 * 2), count)
+    wanted = max(1, wanted // 2 * 2)
+    nominal = np.linspace(0, count - 1, wanted).round().astype(int).tolist()
+    anchors = sorted({round(time * fps) for time in times if 0 <= round(time * fps) < count})
+    occupied = set(nominal) & set(anchors)
+    for index in anchors:
+        if index in occupied:
+            continue
+        replaceable = set(nominal) - occupied
+        if not replaceable:
+            break
+        nearest = min(replaceable, key=lambda value: (abs(value - index), value))
+        nominal[nominal.index(nearest)] = index
+        occupied.add(index)
+    return sorted(nominal) if wanted > 1 else nominal * 2
+
+
+@functools.lru_cache(maxsize=4)
+def decoded_video(path, expected_sha, requested_times):
+    if sha256(Path(path)) != expected_sha:
+        raise ValueError(f"Video changed since preparation: {path}")
+    cap = cv2.VideoCapture(path)
+    try:
+        count, fps = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)), cap.get(cv2.CAP_PROP_FPS)
+        if count < 1 or not np.isfinite(fps) or fps <= 0:
+            raise ValueError(f"Unreadable training video: {path}")
+        indices = frame_indices(count, fps, requested_times)
+        frames = []
+        for index in indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+            ok, frame = cap.read()
+            if not ok:
+                raise ValueError(f"Cannot decode frame {index} in {path}")
+            frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        return np.stack(frames), indices, fps, count
+    finally:
+        cap.release()
+
+
+class Encoder:
+    def __init__(self, processor, device):
+        self.processor = processor
+        self.device = device
+        self.template = Template(upstream.FORMAT_PROMPT.read_text(encoding="utf-8"))
+
+    def inputs(self, row, clarification=None):
+        import torch
+
+        times = tuple(float(value) for value in TIME.findall(row["question"]))
+        video, indices, fps, count = decoded_video(row["video_path"], row["video_sha256"], times)
+        user = upstream._message_content(row, self.template)
+        if clarification:
+            user.append({"type": "text", "text": "\n" + clarification})
+        messages = [{"role": "system", "content": upstream.SYSTEM_PROMPT}, {"role": "user", "content": user}]
+        prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
+                                                    enable_thinking=False) + "<think>\n\n</think>\n\n"
+        metadata = {"frames_indices": indices.copy(), "fps": fps, "total_num_frames": count}
+        features = self.processor(text=prompt, videos=[video], return_tensors="pt",
+                                  videos_kwargs={"return_metadata": True, "do_sample_frames": False,
+                                                 "video_metadata": [metadata],
+                                                 "size": {"shortest_edge": 1024, "longest_edge": PIXELS * len(video)}})
+        inputs = {key: value.to(self.device, dtype=torch.float16 if key == "pixel_values_videos" else value.dtype)
+                  for key, value in features.items() if isinstance(value, torch.Tensor)}
+        grid = inputs["video_grid_thw"][0].tolist()
+        patch = self.processor.video_processor.patch_size
+        if grid[1] * grid[2] * patch**2 > PIXELS:
+            raise ValueError(f"Processor exceeded frame pixel budget for {row['id']}: {grid}")
+        trace = {"prompt": prompt, "frame_indices": indices, "frame_timestamps": [index / fps for index in indices],
+                 "video_fps": fps, "video_grid_thw": grid, "input_tokens": inputs["input_ids"].shape[1],
+                 "requested_timestamps": times, "nearest_frame_error_seconds": {
+                     str(time): min(abs(time - index / fps) for index in indices) for time in times}}
+        return inputs, trace
+
+    def supervised(self, row):
+        import torch
+
+        inputs, trace = self.inputs(row)
+        answer = f"{row['teacher_value']} {row['unit']}"
+        tokenizer = self.processor.tokenizer
+        suffix = tokenizer.encode(answer + "<|im_end|>", add_special_tokens=False)
+        if len(suffix) < 2 or suffix[-1] != tokenizer.convert_tokens_to_ids("<|im_end|>"):
+            raise ValueError("Missing supervised answer/EOS tokens")
+        targets = torch.tensor([suffix], dtype=torch.long, device=self.device)
+        inputs["input_ids"] = torch.cat((inputs["input_ids"], targets), dim=1)
+        for key in ("attention_mask", "mm_token_type_ids", "token_type_ids"):
+            if key in inputs:
+                fill = 1 if key == "attention_mask" else 0
+                extension = torch.full_like(targets, fill, dtype=inputs[key].dtype)
+                inputs[key] = torch.cat((inputs[key], extension), dim=1)
+        trace.update(assistant_answer=answer, supervised_token_ids=suffix)
+        return inputs, targets, trace
+
+
+def validate_generation(contract, row, answer, ids, eos, clarification):
+    ended = bool(ids and ids[-1] in eos)
+    if row["unit"]:
+        return contract.validate_answer(answer, row["question"], new_tokens=len(ids), ended_with_eos=ended,
+                                        require_known_eos=True, enforce_six_digits=bool(clarification))
+    # Use the benchmark's native numeric scale when the question leaves the unit unspecified.
+    raw = answer.strip().replace("−", "-")
+    match = re.fullmatch(rf"({contract.NUMBER})\s*(.*?)", raw)
+    value, unit = None, None
+    reasons = []
+    if match:
+        number, suffix = match.groups()
+        unit = contract.canonical_unit(suffix) if suffix else None
+        value = finite(number)
+        if value is None:
+            reasons.append("NONFINITE_VALUE")
+        elif value < 0 and contract.nonnegative_quantity(row["question"]):
+            reasons.append("NEGATIVE_SCALAR_MAGNITUDE")
+        if suffix and unit is None:
+            reasons.append("MALFORMED_OR_UNRECOGNIZED_UNIT")
+    else:
+        reasons.append("MALFORMED_WHOLE_ANSWER")
+    if not ended or len(ids) >= 64:
+        reasons.append("MISSING_EOS_OR_TOKEN_LIMIT")
+    return {"accepted": not reasons, "reasons": reasons, "parsed_value": value if not reasons else None,
+            "requested_unit": None, "response_unit": unit, "ended_with_eos": ended}
+
+
+def generate(model, encoder, contract, row):
+    import torch
+
+    eos = model.generation_config.eos_token_id
+    eos = {eos} if isinstance(eos, int) else set(eos or ())
+    attempts = []
+    retry = (f"Answer this question in {row['unit']}. Return exactly one finite number with at most "
+             "six significant digits followed by that unit. Do not include explanations." if row["unit"]
+             else "Return exactly one finite number, optionally followed by its unit. Do not include explanations.")
+    for clarification in (None, retry):
+        inputs, trace = encoder.inputs(row, clarification)
+        with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+            sequence = model.generate(**inputs, do_sample=False, max_new_tokens=64, use_cache=True)
+        ids = sequence[0, trace["input_tokens"]:].tolist()
+        answer = encoder.processor.tokenizer.decode(ids, skip_special_tokens=True)
+        validation = validate_generation(contract, row, answer, ids, eos, clarification)
+        attempts.append({**trace, "generated_ids": ids, "raw_output": answer, "validation": validation})
+        if validation["accepted"]:
+            break
+    return {"id": row["id"], "video_id": row["video_id"], "group": row["group"],
+            "video_sha256": row["video_sha256"], "attempts": attempts, "raw_output": answer,
+            "parsed_value": validation["parsed_value"], "status": "parsed" if validation["accepted"] else "parse_failure"}

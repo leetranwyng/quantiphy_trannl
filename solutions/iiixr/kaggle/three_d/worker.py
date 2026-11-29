@@ -99,12 +99,40 @@ out.reset_index()[OUT_COLS].to_csv(f"{R}/preds/{SPLIT}_{PFX}_d_vw.csv", index=Fa
     if not items:
         open(OUT, "w", encoding="utf-8").close()
         return
-    if os.environ.get("IIIXR_MOLMO") != "vllm-bnb":
-        raise RuntimeError(f"Molmo T4 backend disabled; requested video/phrase pairs={items}")
+    backend = os.environ.get("IIIXR_MOLMO", "disabled")
+    if backend == "disabled":
+        raise RuntimeError(f"Molmo disabled; set MOLMO='hf-bnb' for fresh runs; requested video/phrase pairs={items}")
+    if error := os.environ.get("IIIXR_MOLMO_ASSET_ERROR"):
+        raise RuntimeError(f"Molmo {backend} assets unavailable: {error}; requested video/phrase pairs={items}")
 """)
         source = replace_once(source, "    from vllm import LLM, SamplingParams\n", "")
-        source = replace_once(source, "    llm = LLM(model=", "    from vllm import LLM, SamplingParams\n    llm = LLM(dtype='float16', quantization='bitsandbytes', enforce_eager=True, model=")
-        source = replace_once(source, 'm.update(points=', 'trace.log("molmo_response", prompt=f"Point to the {m[\'phrase\']}.", response=txt, metadata=m)\n            m.update(points=')
+        start = source.index("    llm = LLM(model=")
+        end = source.index("    convs, meta", start)
+        source = source[:start] + '''    model_path = f"{R}/models/Molmo2-8B"
+    if backend == "hf-bnb":
+        model = trace.Molmo(model_path)
+    elif backend == "vllm-bnb":
+        from vllm import LLM, SamplingParams
+
+        model = LLM(model=model_path, dtype="float16", quantization="bitsandbytes", enforce_eager=True,
+                    trust_remote_code=True, max_model_len=8192, gpu_memory_utilization=a.gpu_mem,
+                    seed=0, limit_mm_per_prompt={"image": 1}, max_num_seqs=16)
+        sampling = SamplingParams(temperature=0.0, max_tokens=96)
+    else:
+        raise ValueError(f"Unknown Molmo backend: {backend}")
+''' + source[end:]
+        source = replace_once(source, "    convs, meta = [], []", "    convs, meta, frame_indices = [], [], []")
+        source = replace_once(source, "        del frames", "                frame_indices.append(int(fidx[k]))\n        del frames")
+        source = replace_once(source, "    outs = llm.chat(convs, sp, use_tqdm=False)", '''    if backend == "hf-bnb":
+        contents = (conv[0]["content"] for conv in convs)
+        responses = (model.point(image["image_pil"], text["text"]) for image, text in contents)
+    else:
+        responses = (out.outputs[0].text for out in model.chat(convs, sampling, use_tqdm=False))''')
+        source = replace_once(source, "        for m, o in zip(meta, outs):\n            txt = o.outputs[0].text",
+                              "        for m, frame_index, txt in zip(meta, frame_indices, responses, strict=True):")
+        source = replace_once(source, "            fo.write(json.dumps(m, ensure_ascii=False)", '''            trace.log("molmo_response", video_id=m["video_id"], backend=backend, frame_index=frame_index,
+                      prompt=f"Point to the {m['phrase']}.", response=txt, metadata=m)
+            fo.write(json.dumps(m, ensure_ascii=False)''')
     if name == "geo/moge_run.py":
         source = replace_once(source, '            d = np.where(m &', '            trace.arrays("moge_infer", locals(), image=img, intrinsics=K, depth=d, mask=m, points=o.get("points"), normal=o.get("normal"))\n            d = np.where(m &')
     if name == "geo/measure_v3.py":
@@ -248,7 +276,8 @@ class Stages:
         err_path = trace_dir / f"stderr-{attempts}.txt"
         event_started = time.time()
         command = [sys.executable, "-u", "-m", f"{PACKAGE}.worker", "--script", str(root / script), "--", *args]
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("QP_", "RL_", "XG_"))}
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("QP_", "RL_", "XG_")) and k != "IIIXR_MOLMO_ASSET_ERROR"}
         env.update(QP_ROOT=str(root), QP_PATCH_STRICT="1", PYTHONIOENCODING="utf-8", PYTHONHASHSEED="0",
                    HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", HF_HOME=str(root / "hf-offline"),
                    HF_MODULES_CACHE=str(root / "hf-modules"), CUDA_VISIBLE_DEVICES=cfg["gpu"] if models else "",
@@ -268,7 +297,7 @@ class Stages:
                                         for m in unavailable)
                     raise RuntimeError(f"Model or dependency unavailable: {details}")
                 if "molmo" in models and not cfg["models"].get("molmo", {}).get("available"):
-                    env["IIIXR_MOLMO"] = "disabled"
+                    env["IIIXR_MOLMO_ASSET_ERROR"] = cfg["models"].get("molmo", {}).get("error") or "no asset metadata"
                 proc = subprocess.run(command, cwd=root, env=env, stdout=out, stderr=err, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"Worker exited {proc.returncode}")

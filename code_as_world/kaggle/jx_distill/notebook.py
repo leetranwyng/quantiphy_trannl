@@ -1,0 +1,61 @@
+"""Kaggle notebook driver for configuration B."""
+from __future__ import annotations
+
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+from code_as_world.kaggle.artifacts import read_json
+
+from .runtime import model_snapshot
+
+PACKAGE = "code_as_world.kaggle.jx_distill"
+
+
+def run_module(module, arguments, distributed=False):
+    prefix = ["-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2"] if distributed else []
+    command = [sys.executable, "-u", *prefix, "-m", f"{PACKAGE}.{module}", *map(str, arguments)]
+    print(" ".join(command), flush=True)
+    subprocess.run(command, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scope", choices=("sanity", "full"), required=True)
+    parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--review", type=Path)
+    parser.add_argument("--prepare-only", action="store_true")
+    args = parser.parse_args()
+
+    import torch
+
+    if not args.prepare_only and (torch.cuda.device_count() != 2
+                                 or any("T4" not in torch.cuda.get_device_name(i) for i in range(2))):
+        raise ValueError("Select GPU T4 x2 in the Kaggle notebook settings")
+    cache, output = args.cache.resolve(), args.output.resolve()
+    manifests = output / "manifests"
+    review = ["--review", args.review] if args.review else []
+    run_module("prepare_jx_distill", ["--cache", cache, "--output", manifests, *review])
+    if args.prepare_only:
+        return
+    model_snapshot(cache)
+    shared = ["--cache", cache, "--prepared", manifests]
+    sanity = output / "sanity"
+    run_module("train_jx_qlora_t4", [*shared, "--scope", "sanity", "--output", sanity], distributed=True)
+    receipt = sanity / "selection.json"
+    if read_json(receipt)["status"] != "PASS":
+        raise RuntimeError("Configuration B failed sanity checks")
+    if args.scope == "full":
+        training = output / "training"
+        run_module("train_jx_qlora_t4", [*shared, "--scope", "full", "--output", training,
+                                       "--sanity-receipt", receipt], distributed=True)
+        run_module("eval_jx_distill", [*shared, "--training", training, "--output", output / "evaluation"], distributed=True)
+        print((output / "evaluation" / "evaluation.json").read_text(encoding="utf-8"), flush=True)
+    else:
+        print(receipt.read_text(encoding="utf-8"), flush=True)
+
+
+if __name__ == "__main__":
+    main()
