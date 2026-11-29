@@ -12,7 +12,7 @@ from code_as_world.kaggle.artifacts import read_json, sha256, write_json
 
 from .common import (FPS, FRAMES, MODEL, MODEL_REV, PIXELS, SEED, git_commit, load_contract, metrics,
                      read_csv, row_score)
-from .runtime import JX_INFERENCE_FRAMES, JX_INFERENCE_PIXELS, Encoder, generate, load_model, prepared, runtime
+from .runtime import JX_VIDEO_PROFILE, JX_VIDEO_SETTINGS, Encoder, generate, load_model, prepared, runtime
 
 ACCUMULATION = 8
 EFFECTIVE_BATCH = 16
@@ -31,6 +31,22 @@ def epoch_batches(rows, epoch, rank):
 def checkpoint_steps(steps_per_epoch, epochs):
     return {epoch * steps_per_epoch + math.ceil(steps_per_epoch * quarter / 4)
             for epoch in range(epochs) for quarter in range(1, 5)}
+
+
+def verify_sanity_receipt(receipt, files, commit, jx_inference_video):
+    if (receipt.get("scope") != "sanity" or receipt.get("status") != "PASS"
+            or receipt.get("prepared_files") != files or receipt.get("commit") != commit):
+        raise ValueError("Sanity receipt must pass on this checkout and prepared split")
+    expected = JX_VIDEO_PROFILE if jx_inference_video else None
+    if receipt.get("jx_inference_video") != expected:
+        raise ValueError("Sanity and full training must use the same video profile")
+    if jx_inference_video:
+        devices = receipt.get("gpus", {})
+        if set(devices) != {"0", "1"} or any(
+            "T4" not in gpu.get("name", "") or gpu.get("real_weight_updates", 0) < 1
+            or gpu.get("max_processed_frames", 0) != expected["max_frames"] for gpu in devices.values()
+        ):
+            raise ValueError("JX video sanity must exercise 32 frames and verify a weight update on each T4")
 
 
 def evaluate(model, encoder, contract, rows, rank):
@@ -61,7 +77,7 @@ def optimizer_step(batch, ddp, encoder, optimizer, scaler, trainable, device, se
             sync = ddp.no_sync() if index < len(batch) - 1 else nullcontext()
             with sync:
                 inputs, targets, details = encoder.supervised(row)
-                if encoder.jx_inference_video:
+                if encoder.jx_inference_video and verify_update:
                     print(f"GPU {device.index} JX video question {row['id']}: {details['processed_frames']} frames × "
                           f"{details['pixels_per_frame']} pixels, {details['input_tokens']} input tokens", flush=True)
                 with torch.autocast("cuda", dtype=torch.float16):
@@ -130,10 +146,11 @@ def main():
     parser.add_argument("--scope", choices=("sanity", "full"), required=True)
     parser.add_argument("--sanity-receipt", type=Path)
     parser.add_argument("--jx-inference-video", action="store_true", dest="jx_inference_video",
-                        help="Use the published JX inference video sampler during sanity training")
+                        help="Use the published JX inference video sampler during training")
+    parser.add_argument("--epochs", type=int, default=2, help="Number of epochs for full training")
     args = parser.parse_args()
-    if args.jx_inference_video and args.scope != "sanity":
-        parser.error("--jx-inference-video requires --scope sanity")
+    if args.epochs < 1 or (args.scope == "sanity" and args.epochs != 2):
+        parser.error("--epochs must be positive and applies only to --scope full")
 
     if args.jx_inference_video:
         os.environ["FORCE_QWENVL_VIDEO_READER"] = "decord"
@@ -147,11 +164,10 @@ def main():
     current_commit = git_commit()
     sanity = args.scope == "sanity"
     if not sanity:
-        if not args.sanity_receipt:
+        if args.sanity_receipt:
+            verify_sanity_receipt(read_json(args.sanity_receipt), info["files"], current_commit, args.jx_inference_video)
+        elif not args.jx_inference_video:
             raise ValueError("Full training requires the successful sanity receipt")
-        receipt = read_json(args.sanity_receipt)
-        if receipt["status"] != "PASS" or receipt["prepared_files"] != info["files"] or receipt["commit"] != current_commit:
-            raise ValueError("Sanity receipt must pass on this checkout and prepared split")
 
     rank, local_rank, device = runtime()
     torch.manual_seed(SEED)
@@ -162,7 +178,7 @@ def main():
     encoder = Encoder(processor, device, cache=args.cache, jx_inference_video=args.jx_inference_video)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=LR, weight_decay=0.01)
-    epochs = 1 if sanity else 2
+    epochs = 1 if sanity else args.epochs
     epoch_steps = math.ceil(len(train) / EFFECTIVE_BATCH)
     total_steps = epoch_steps * epochs
     scheduler = get_cosine_schedule_with_warmup(optimizer, math.ceil(total_steps * 0.05), total_steps)
@@ -178,8 +194,7 @@ def main():
                 "gradient_checkpointing": True, "optimizer": "AdamW", "weight_decay": 0.01,
                 "warmup_fraction": 0.05, "gradient_clip": 1.0, "scheduler": "cosine", "precision": "NF4/fp16"}
     if args.jx_inference_video:
-        identity.update(frames=JX_INFERENCE_FRAMES, max_pixels=JX_INFERENCE_PIXELS, sample_fps=None,
-                        video_sampling="jx_inference_decord", video_fps_argument=2.0)
+        identity.update(JX_VIDEO_SETTINGS)
     if rank == 0:
         print(f"Trainable LoRA parameters: {identity['trainable_parameters']}; projection modules: {len(targets)}", flush=True)
         if (output / "run.json").exists() and read_json(output / "run.json") != identity:
@@ -210,7 +225,7 @@ def main():
             except torch.cuda.OutOfMemoryError as error:
                 if args.jx_inference_video:
                     write_json(output / f"oom_gpu_{rank}.json", {"rank": rank, "step": expected_step,
-                               "max_frames": JX_INFERENCE_FRAMES, "max_pixels": JX_INFERENCE_PIXELS,
+                               **JX_VIDEO_PROFILE,
                                "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
                                "peak_reserved_bytes": torch.cuda.max_memory_reserved(device), "error": str(error)})
                 raise
@@ -241,6 +256,8 @@ def main():
                   "adapter_config_sha256": sha256(best / "adapter_config.json"), "teacher_dev": summaries[best.name],
                   "checkpoints": summaries, "commit": current_commit, "prepared_commit": info["commit"],
                   "prepared_files": info["files"], "scope": args.scope}
+        if args.jx_inference_video:
+            chosen.update(jx_inference_video=JX_VIDEO_PROFILE, epochs=epochs, optimizer_steps=total_steps)
         if sanity:
             gpu_evidence = {str(gpu): [read_json(output / "train_trace" / f"step-{s:05d}-gpu-{gpu}.json")
                                        for s in range(1, total_steps + 1)] for gpu in (0, 1)}
@@ -253,7 +270,6 @@ def main():
                           "peak_allocated_bytes": max(t["peak_allocated_bytes"] for t in traces)}
                           for gpu, traces in gpu_evidence.items()})
             if args.jx_inference_video:
-                chosen["jx_inference_video"] = {"max_frames": JX_INFERENCE_FRAMES, "max_pixels": JX_INFERENCE_PIXELS}
                 for gpu, traces in gpu_evidence.items():
                     microbatches = [row for step_trace in traces for row in step_trace["microbatches"]]
                     chosen["gpus"][gpu].update(
@@ -264,6 +280,7 @@ def main():
                         max_pixels_per_frame=max(row["pixels_per_frame"] for row in microbatches),
                         real_weight_updates=sum(bool(t["optimizer_changed_weight"]) for t in traces),
                     )
+            verify_sanity_receipt(chosen, info["files"], current_commit, args.jx_inference_video)
         write_json(output / "selection.json", chosen)
     dist.barrier()
     dist.destroy_process_group()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from collections import defaultdict
 from contextlib import nullcontext
 from html import escape
@@ -10,7 +11,7 @@ from code_as_world.kaggle.artifacts import read_json, sha256, write_json, write_
 
 from .common import (FPS, FRAMES, MODEL_REV, PIXELS, VAL_FILE, finite, git_commit, load_contract, metrics,
                      norm, read_csv, row_score, table, write_csv)
-from .runtime import Encoder, generate, load_model, prepared, runtime
+from .runtime import JX_VIDEO_PROFILE, JX_VIDEO_SETTINGS, Encoder, generate, load_model, prepared, runtime
 
 LEGACY_TYPOS = {"2352": ("velolicty", "velocity"), "2916": ("diasplacement", "displacement"),
                 "2917": ("soccerball", "soccer ball")}
@@ -120,6 +121,11 @@ def main():
     selection = read_json(args.training / "selection.json")
     if selection["scope"] != "full" or selection["commit"] != current_commit or selection["prepared_files"] != info["files"]:
         raise ValueError("Evaluation requires a full checkpoint selected on this manifest's teacher_dev")
+    jx_profile = selection.get("jx_inference_video")
+    if jx_profile is not None:
+        if jx_profile != JX_VIDEO_PROFILE:
+            raise ValueError(f"Unsupported checkpoint video profile: {jx_profile}")
+        os.environ["FORCE_QWENVL_VIDEO_READER"] = "decord"
     adapter_path = args.training / selection["checkpoint"]
     if (sha256(adapter_path / "adapter_model.safetensors") != selection["adapter_sha256"]
             or sha256(adapter_path / "adapter_config.json") != selection["adapter_config_sha256"]):
@@ -132,6 +138,8 @@ def main():
               "manifest_sha256": info["files"]["evaluation_manifest.csv"], "validation_csv_sha256": info["validation_csv_sha256"],
               "model_revision": MODEL_REV, "frames": FRAMES, "sample_fps": FPS, "max_pixels": PIXELS,
               "precision": "NF4/fp16", "do_sample": False, "max_new_tokens": 64}
+    if jx_profile is not None:
+        sealed.update(JX_VIDEO_SETTINGS)
     if rank == 0:
         if (output / "evaluation_lock.json").exists() and read_json(output / "evaluation_lock.json") != sealed:
             raise ValueError("Evaluation output is locked to another checkpoint or configuration")
@@ -140,7 +148,7 @@ def main():
     contract = load_contract(args.cache / "jx")
     base, processor = load_model(args.cache / "model", local_rank, train=False)
     model = PeftModel.from_pretrained(base, adapter_path, is_trainable=False).eval()
-    encoder = Encoder(processor, device, cache=args.cache)
+    encoder = Encoder(processor, device, cache=args.cache, jx_inference_video=jx_profile is not None)
     tasks = eval_rows[rank::2]
     for variant in ("base", "adapter"):
         with model.disable_adapter() if variant == "base" else nullcontext():

@@ -29,9 +29,12 @@ def main():
     parser.add_argument("--review", type=Path)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--jx-inference-video", action="store_true", dest="jx_inference_video")
+    parser.add_argument("--epochs", type=int, default=2, help="Number of epochs for full training")
     args = parser.parse_args()
-    if args.jx_inference_video and (args.scope != "sanity" or args.prepare_only):
-        parser.error("--jx-inference-video requires a training sanity run")
+    if args.epochs < 1 or (args.scope == "sanity" and args.epochs != 2):
+        parser.error("--epochs must be positive and applies only to --scope full")
+    if args.jx_inference_video and args.prepare_only:
+        parser.error("--jx-inference-video applies only to training runs")
 
     import torch
 
@@ -54,20 +57,24 @@ def main():
             return
     model_snapshot(cache)
     shared = ["--cache", cache, "--prepared", manifests]
-    sanity = output / "sanity"
     video_profile = ["--jx-inference-video"] if args.jx_inference_video else []
-    run_module("train_jx_qlora_t4", [*shared, "--scope", "sanity", "--output", sanity, *video_profile], distributed=True)
-    receipt = sanity / "selection.json"
-    if read_json(receipt)["status"] != "PASS":
-        raise RuntimeError("Configuration B failed sanity checks")
-    if args.scope == "full":
-        training = output / "training"
-        run_module("train_jx_qlora_t4", [*shared, "--scope", "full", "--output", training,
-                                       "--sanity-receipt", receipt], distributed=True)
-        run_module("eval_jx_distill", [*shared, "--training", training, "--output", output / "evaluation"], distributed=True)
-        print((output / "evaluation" / "evaluation.json").read_text(encoding="utf-8"), flush=True)
-    else:
-        print(receipt.read_text(encoding="utf-8"), flush=True)
+    receipt_args = []
+    if args.scope == "sanity" or not args.jx_inference_video:
+        sanity = output / "sanity"
+        run_module("train_jx_qlora_t4", [*shared, "--scope", "sanity", "--output", sanity, *video_profile], distributed=True)
+        receipt = sanity / "selection.json"
+        if read_json(receipt)["status"] != "PASS":
+            raise RuntimeError("Configuration B failed sanity checks")
+        if args.scope == "sanity":
+            print(receipt.read_text(encoding="utf-8"), flush=True)
+            return
+        receipt_args = ["--sanity-receipt", receipt]
+
+    training = output / "training"
+    run_module("train_jx_qlora_t4", [*shared, "--scope", "full", "--output", training,
+                                   "--epochs", args.epochs, *video_profile, *receipt_args], distributed=True)
+    run_module("eval_jx_distill", [*shared, "--training", training, "--output", output / "evaluation"], distributed=True)
+    print((output / "evaluation" / "evaluation.json").read_text(encoding="utf-8"), flush=True)
 
 
 if __name__ == "__main__":

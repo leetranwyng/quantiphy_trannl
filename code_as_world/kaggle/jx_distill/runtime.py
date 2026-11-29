@@ -20,6 +20,9 @@ TARGETS = {"q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down
 TIME = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:seconds?\b|s\b)(?!\s*\^)", re.I)
 JX_INFERENCE_FRAMES = 32
 JX_INFERENCE_PIXELS = 262144
+JX_VIDEO_PROFILE = {"max_frames": JX_INFERENCE_FRAMES, "max_pixels": JX_INFERENCE_PIXELS}
+JX_VIDEO_SETTINGS = {"frames": JX_INFERENCE_FRAMES, "max_pixels": JX_INFERENCE_PIXELS, "sample_fps": None,
+                     "video_sampling": "jx_inference_decord", "video_fps_argument": 2.0}
 
 
 def prepared(path):
