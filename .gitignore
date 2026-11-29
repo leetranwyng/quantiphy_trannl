@@ -5,6 +5,7 @@ __pycache__/
 weights/
 
 outputs/*
+/notebooks_results/
 results/
 data/
 
