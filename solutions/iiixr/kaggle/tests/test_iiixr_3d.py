@@ -30,6 +30,32 @@ class ThreeDTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "hf-bnb assets unavailable: weights unavailable.*captured_0013.*slope"):
             self.run_molmo_fixture("target_no_track", asset_error="weights unavailable")
 
+    def test_molmo_runtime_uses_a_versioned_target_and_reuses_it_offline(self):
+        with self.assertRaisesRegex(FileNotFoundError, "Molmo runtime cache missing"):
+            workflow.molmo_runtime(self.root, local_only=True)
+
+        def install(command, step):
+            self.assertEqual(step, "runtime installation")
+            self.assertIn("--no-deps", command)
+            self.assertIn("transformers==4.57.6", command)
+            Path(command[command.index("--target") + 1]).mkdir()
+
+        with patch.object(workflow, "run_molmo_setup", side_effect=install) as setup:
+            target = workflow.molmo_runtime(self.root, local_only=False)
+            self.assertEqual(workflow.molmo_runtime(self.root, local_only=True), target)
+        setup.assert_called_once()
+
+    def test_only_hf_molmo_stage_gets_isolated_runtime(self):
+        runtime = self.root / "molmo-runtime"
+        config = {"scope": [], "models": {"molmo": {"available": True}}, "gpu": "", "input_key": "fixture",
+                  "molmo": "hf-bnb", "molmo_runtime_path": str(runtime)}
+        stages = worker.Stages(self.root, config)
+        with patch.object(worker.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as launch:
+            self.assertTrue(stages.run("molmo", "geo/molmo_ground.py", models=("molmo",)))
+            self.assertTrue(stages.run("parse_v2", "geo/parse_v2.py"))
+        molmo, parse = [call.kwargs["env"]["PYTHONPATH"].split(os.pathsep) for call in launch.call_args_list]
+        self.assertEqual(molmo, [str(runtime), *parse])
+
     def test_molmo_hf_points_keep_upstream_coordinates_and_trace(self):
         with patch.object(trace, "Molmo") as backend, patch.object(trace, "log") as log:
             backend.return_value.point.return_value = '<points coords="1 0250 0500">slope</points>'

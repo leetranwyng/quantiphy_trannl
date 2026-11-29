@@ -298,6 +298,8 @@ class Stages:
                     raise RuntimeError(f"Model or dependency unavailable: {details}")
                 if "molmo" in models and not cfg["models"].get("molmo", {}).get("available"):
                     env["IIIXR_MOLMO_ASSET_ERROR"] = cfg["models"].get("molmo", {}).get("error") or "no asset metadata"
+                if "molmo" in models and cfg.get("molmo") == "hf-bnb" and cfg.get("molmo_runtime_path"):
+                    env["PYTHONPATH"] = os.pathsep.join((cfg["molmo_runtime_path"], env["PYTHONPATH"]))
                 proc = subprocess.run(command, cwd=root, env=env, stdout=out, stderr=err, check=False)
             if proc.returncode != 0:
                 raise RuntimeError(f"Worker exited {proc.returncode}")

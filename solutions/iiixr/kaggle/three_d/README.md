@@ -11,6 +11,8 @@ Full gồm **90 câu trên 12 video**, chia thành 43 S3, 21 V3 và 26 A3. Sanit
 
 Fresh chạy Qwen video QA trước tracking và MoGe để phát hiện lỗi đầu vào video sớm. Khi worker lỗi, tab Logs in tên stage, đoạn cuối của traceback và đường dẫn log đầy đủ. Notebook fresh báo lỗi nếu số câu có dự đoán thấp hơn số câu yêu cầu và in ID đầu tiên bị thiếu. Archive vẫn được xuất khi workflow hoàn thành bước đóng gói.
 
+Với `MOLMO = "hf-bnb"`, workflow tự cài Transformers 4.57.6 và các phiên bản Hugging Face Hub/tokenizers tương thích vào `CACHE/molmo-runtime`. Chỉ subprocess Molmo dùng bộ thư viện này. Workflow thử processor với một ảnh mẫu trước khi bắt đầu worker GPU. Nếu bước này lỗi, xem `run/model_assets.json`. Khi chạy `--models-local-only`, dùng lại cache đã chuẩn bị từ một lượt bật Internet.
+
 Trên T4, Qwen video QA giữ nguyên các frame đã lấy mẫu và timestamp, rồi giảm độ phân giải theo ngân sách tối đa 3.072 token video. Nếu CUDA hết VRAM, thử lại cùng câu ở 1.536 rồi 768 token. Trace ghi ngân sách, số token thực tế và lưới video của từng lần thử.
 
 ```bash

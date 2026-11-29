@@ -97,9 +97,10 @@ class Molmo:
 
     def __init__(self, model):
         import torch
-        from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
+        from transformers import AutoModelForImageTextToText, BitsAndBytesConfig, __version__
 
-        self.processor = AutoProcessor.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+        print(f"Molmo Transformers {__version__}", flush=True)
+        self.processor = self.load_processor(model)
         self.model = AutoModelForImageTextToText.from_pretrained(
             model, trust_remote_code=True, local_files_only=True, dtype=torch.float16,
             device_map={"": 0}, attn_implementation="sdpa",
@@ -107,14 +108,23 @@ class Molmo:
                                                  bnb_4bit_use_double_quant=True, bnb_4bit_compute_dtype=torch.float16),
         ).eval()
 
+    @staticmethod
+    def load_processor(model):
+        from transformers import AutoProcessor
+
+        return AutoProcessor.from_pretrained(model, trust_remote_code=True, local_files_only=True)
+
+    @staticmethod
+    def point_inputs(processor, image, prompt):
+        messages = [{"role": "user", "content": [{"type": "image", "image": image},
+                                                  {"type": "text", "text": prompt}]}]
+        return processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                             return_tensors="pt", return_dict=True)
+
     def point(self, image, prompt):
         import torch
 
-        messages = [{"role": "user", "content": [{"type": "image", "image": image},
-                                                  {"type": "text", "text": prompt}]}]
-        inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
-                                                    return_tensors="pt", return_dict=True)
-        inputs = inputs.to(self.model.device, dtype=torch.float16)
+        inputs = self.point_inputs(self.processor, image, prompt).to(self.model.device, dtype=torch.float16)
         with torch.inference_mode():
             output = self.model.generate(**inputs, do_sample=False, max_new_tokens=96)
         return self.processor.tokenizer.decode(output[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)

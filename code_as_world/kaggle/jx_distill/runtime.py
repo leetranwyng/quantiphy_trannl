@@ -12,7 +12,8 @@ from jinja2 import Template
 from code_as_world import evaluation as upstream
 from code_as_world.kaggle.artifacts import read_json, sha256
 
-from .common import FPS, FRAMES, MODEL, MODEL_REV, MODEL_SHA, PIXELS, finite, git_commit
+from .common import (FPS, FRAMES, MODEL, MODEL_REV, MODEL_SHA, PIXELS, TEST_REV, VAL_FILE, VAL_REV,
+                     fetch_jx, finite, read_csv)
 
 TARGETS = {"q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj",
            "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"}
@@ -21,12 +22,83 @@ TIME = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:seconds?\b|s\b)(?!\s*\^)", re
 
 def prepared(path):
     info = read_json(path / "prepare.json")
-    if info["commit"] != git_commit():
-        raise ValueError("Manifest and current checkout must use the same Git commit")
     for name, expected in info["files"].items():
         if sha256(path / name) != expected:
             raise ValueError(f"Prepared file changed: {name}")
     return info
+
+
+@functools.lru_cache(maxsize=8)
+def _video_index(root_str):
+    root = Path(root_str)
+    if not root.is_dir():
+        return {}
+    index = {}
+    for path in sorted(root.rglob("*.mp4")):
+        index.setdefault(path.stem.strip(), []).append(path)
+    return index
+
+
+def resolve_video_path(row, cache=None):
+    recorded = Path(row["video_path"])
+    if recorded.is_file():
+        return str(recorded)
+    if cache is None:
+        raise FileNotFoundError(f"Video not found at {recorded} and no cache directory was provided")
+    cache_root = Path(cache).resolve()
+    video_id = row["video_id"].strip()
+    expected_sha = row["video_sha256"]
+    candidates = []
+    for sub in ("test", "validation"):
+        candidates.extend(_video_index(str(cache_root / sub)).get(video_id, ()))
+    if not candidates:
+        candidates.extend(_video_index(str(cache_root)).get(video_id, ()))
+    for candidate in candidates:
+        if sha256(candidate) == expected_sha:
+            return str(candidate)
+    raise FileNotFoundError(
+        f"Could not resolve video {video_id} (sha256={expected_sha[:12]}...) from {recorded} or cache {cache_root}"
+    )
+
+
+def ensure_cache_assets(cache, prepared_dir, scope):
+    from huggingface_hub import snapshot_download
+
+    cache_root = Path(cache).resolve()
+    prepared_root = Path(prepared_dir).resolve()
+    fetch_jx(cache_root / "jx", "answer_contract.py")
+    inventory = read_json(prepared_root / "video_inventory.json")
+    manifests = ("sanity_train.csv", "sanity_dev.csv") if scope == "sanity" else (
+        "train_manifest.csv", "teacher_dev_manifest.csv", "evaluation_manifest.csv"
+    )
+    needed_test, needed_val = set(), set()
+    for name in manifests:
+        split = "validation" if name == "evaluation_manifest.csv" else "test"
+        for row in read_csv(prepared_root / name):
+            try:
+                resolve_video_path(row, cache_root)
+                continue
+            except FileNotFoundError:
+                pass
+            key = f"{split}:{row['video_id']}"
+            rel = Path(inventory[key]["path"]).name if key in inventory else f"{row['video_id']}.mp4"
+            if split == "test":
+                needed_test.add(f"**/{rel}")
+                needed_test.add(rel)
+            else:
+                needed_val.add(f"**/{rel}")
+                needed_val.add(rel)
+    if needed_test:
+        snapshot_download("PaulineLi/QuantiPhy", repo_type="dataset", revision=TEST_REV,
+                          allow_patterns=sorted(needed_test), local_dir=cache_root / "test")
+        _video_index.cache_clear()
+    val_patterns = set(needed_val)
+    if scope == "full" and not (cache_root / "validation" / VAL_FILE).is_file():
+        val_patterns.add(VAL_FILE)
+    if val_patterns:
+        snapshot_download("PaulineLi/QuantiPhy-validation", repo_type="dataset", revision=VAL_REV,
+                          allow_patterns=sorted(val_patterns), local_dir=cache_root / "validation")
+        _video_index.cache_clear()
 
 
 def runtime():
@@ -138,16 +210,18 @@ def decoded_video(path, expected_sha, requested_times):
 
 
 class Encoder:
-    def __init__(self, processor, device):
+    def __init__(self, processor, device, cache=None):
         self.processor = processor
         self.device = device
+        self.cache = Path(cache).resolve() if cache is not None else None
         self.template = Template(upstream.FORMAT_PROMPT.read_text(encoding="utf-8"))
 
     def inputs(self, row, clarification=None):
         import torch
 
         times = tuple(float(value) for value in TIME.findall(row["question"]))
-        video, indices, fps, count = decoded_video(row["video_path"], row["video_sha256"], times)
+        video_path = resolve_video_path(row, self.cache)
+        video, indices, fps, count = decoded_video(video_path, row["video_sha256"], times)
         user = upstream._message_content(row, self.template)
         if clarification:
             user.append({"type": "text", "text": "\n" + clarification})

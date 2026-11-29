@@ -8,7 +8,8 @@ from pathlib import Path
 
 from code_as_world.kaggle.artifacts import read_json, sha256, write_json, write_jsonl, write_text
 
-from .common import FPS, FRAMES, MODEL_REV, PIXELS, VAL_FILE, finite, load_contract, metrics, norm, read_csv, row_score, table, write_csv
+from .common import (FPS, FRAMES, MODEL_REV, PIXELS, VAL_FILE, finite, git_commit, load_contract, metrics,
+                     norm, read_csv, row_score, table, write_csv)
 from .runtime import Encoder, generate, load_model, prepared, runtime
 
 LEGACY_TYPOS = {"2352": ("velolicty", "velocity"), "2916": ("diasplacement", "displacement"),
@@ -115,8 +116,9 @@ def main():
     from peft import PeftModel
 
     info = prepared(args.prepared)
+    current_commit = git_commit()
     selection = read_json(args.training / "selection.json")
-    if selection["scope"] != "full" or selection["commit"] != info["commit"] or selection["prepared_files"] != info["files"]:
+    if selection["scope"] != "full" or selection["commit"] != current_commit or selection["prepared_files"] != info["files"]:
         raise ValueError("Evaluation requires a full checkpoint selected on this manifest's teacher_dev")
     adapter_path = args.training / selection["checkpoint"]
     if (sha256(adapter_path / "adapter_model.safetensors") != selection["adapter_sha256"]
@@ -125,7 +127,7 @@ def main():
     rank, local_rank, device = runtime()
     output = args.output.resolve()
     eval_rows = read_csv(args.prepared / "evaluation_manifest.csv")
-    sealed = {"commit": info["commit"], "adapter_sha256": selection["adapter_sha256"], "adapter_config_sha256": selection["adapter_config_sha256"],
+    sealed = {"commit": current_commit, "prepared_commit": info["commit"], "adapter_sha256": selection["adapter_sha256"], "adapter_config_sha256": selection["adapter_config_sha256"],
               "selection": selection["checkpoint"], "selection_sha256": sha256(args.training / "selection.json"),
               "manifest_sha256": info["files"]["evaluation_manifest.csv"], "validation_csv_sha256": info["validation_csv_sha256"],
               "model_revision": MODEL_REV, "frames": FRAMES, "sample_fps": FPS, "max_pixels": PIXELS,
@@ -138,7 +140,7 @@ def main():
     contract = load_contract(args.cache / "jx")
     base, processor = load_model(args.cache / "model", local_rank, train=False)
     model = PeftModel.from_pretrained(base, adapter_path, is_trainable=False).eval()
-    encoder = Encoder(processor, device)
+    encoder = Encoder(processor, device, cache=args.cache)
     tasks = eval_rows[rank::2]
     for variant in ("base", "adapter"):
         with model.disable_adapter() if variant == "base" else nullcontext():

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from code_as_world.kaggle.artifacts import read_json
 
-from .runtime import model_snapshot
+from .runtime import ensure_cache_assets, model_snapshot, prepared
 
 PACKAGE = "code_as_world.kaggle.jx_distill"
 
@@ -25,6 +25,7 @@ def main():
     parser.add_argument("--scope", choices=("sanity", "full"), required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--prepared", type=Path, help="Prebuilt manifests directory from an offline/CPU prepare run")
     parser.add_argument("--review", type=Path)
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
@@ -35,11 +36,19 @@ def main():
                                  or any("T4" not in torch.cuda.get_device_name(i) for i in range(2))):
         raise ValueError("Select GPU T4 x2 in the Kaggle notebook settings")
     cache, output = args.cache.resolve(), args.output.resolve()
-    manifests = output / "manifests"
-    review = ["--review", args.review] if args.review else []
-    run_module("prepare_jx_distill", ["--cache", cache, "--output", manifests, *review])
-    if args.prepare_only:
-        return
+    if args.prepared is not None:
+        manifests = args.prepared.resolve()
+        prepared(manifests)
+        if args.prepare_only:
+            print((manifests / "prepare.json").read_text(encoding="utf-8"), flush=True)
+            return
+        ensure_cache_assets(cache, manifests, args.scope)
+    else:
+        manifests = output / "manifests"
+        review = ["--review", args.review] if args.review else []
+        run_module("prepare_jx_distill", ["--cache", cache, "--output", manifests, *review])
+        if args.prepare_only:
+            return
     model_snapshot(cache)
     shared = ["--cache", cache, "--prepared", manifests]
     sanity = output / "sanity"

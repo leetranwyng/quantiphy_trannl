@@ -12,6 +12,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -33,6 +34,7 @@ THIRD_PARTY = {
     "MoGe": ("https://github.com/microsoft/MoGe.git", "74fbce054ebed49800de42d0ad0e83495065719a"),
     "utils3d-moge": ("https://github.com/EasternJournalist/utils3d-moge.git", "62f09d58509485564e24d5d9f6aac9ee9ebc0c37"),
 }
+MOLMO_RUNTIME = {"transformers": "4.57.6", "huggingface_hub": "0.36.0", "tokenizers": "0.22.2"}
 
 
 def run_file_info(run):
@@ -150,6 +152,58 @@ def pinned_checkout(cache, name, uri, revision):
     return dest
 
 
+def run_molmo_setup(command, step, **kwargs):
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            encoding="utf-8", errors="replace", **kwargs)
+    if result.returncode:
+        raise RuntimeError(f"Molmo {step} failed (exit {result.returncode}):\n{result.stdout[-4000:]}")
+    return result.stdout
+
+
+def molmo_runtime(cache, local_only):
+    name = "-".join([sys.implementation.cache_tag, *MOLMO_RUNTIME.values()])
+    parent = cache / "molmo-runtime"
+    target = parent / name
+    ready = target / ".ready"
+    if ready.is_file():
+        return target
+    if local_only:
+        raise FileNotFoundError(f"Molmo runtime cache missing at {target}; run once without --models-local-only")
+    parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".install-", dir=parent) as temporary:
+        staging = Path(temporary) / "packages"
+        pins = [f"{package}=={version}" for package, version in MOLMO_RUNTIME.items()]
+        run_molmo_setup([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-deps",
+                         "--target", str(staging), *pins], "runtime installation")
+        (staging / ready.name).touch()
+        try:
+            staging.rename(target)
+        except OSError:
+            if not ready.is_file():
+                raise
+    return target
+
+
+def probe_molmo_processor(model_path, runtime_path, cache):
+    script = """
+import sys
+from PIL import Image
+from transformers import __version__
+from solutions.iiixr.kaggle.three_d.trace import Molmo
+
+if __version__ != sys.argv[2]:
+    raise RuntimeError(f'Expected Transformers {sys.argv[2]}, got {__version__}')
+processor = Molmo.load_processor(sys.argv[1])
+inputs = Molmo.point_inputs(processor, Image.new('RGB', (320, 240)), 'Point to the slope.')
+if not inputs['input_ids'].numel() or not inputs['pixel_values'].numel():
+    raise RuntimeError('Molmo processor did not produce text and image inputs')
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(runtime_path), str(ROOT))),
+           "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_MODULES_CACHE": str(cache / "molmo-probe-modules")}
+    run_molmo_setup([sys.executable, "-c", script, str(model_path), MOLMO_RUNTIME["transformers"]],
+                    "processor preflight", env=env, cwd=ROOT)
+
+
 def model_assets(args):
     from huggingface_hub import snapshot_download
 
@@ -165,16 +219,24 @@ def model_assets(args):
                     raise RuntimeError("Molmo explicitly disabled")
                 if args.molmo == "vllm-bnb" and importlib.util.find_spec("vllm") is None:
                     raise RuntimeError("vLLM is not installed; use --molmo hf-bnb on Kaggle T4")
+                if args.molmo == "hf-bnb":
+                    config["runtime_versions"] = MOLMO_RUNTIME
+                    config["runtime_path"] = str(molmo_runtime(args.cache, args.models_local_only))
             mounted = args.models_dir / alias / rev if args.models_dir else None
             path = mounted if mounted and mounted.is_dir() else Path(snapshot_download(
                 repo_id, revision=rev, cache_dir=args.cache / "hf-models", max_workers=2,
                 allow_patterns=item.get("allow_patterns"), local_files_only=args.models_local_only))
             config.update(available=True, path=str(path))
+            if key == "molmo" and args.molmo == "hf-bnb":
+                probe_molmo_processor(path, Path(config["runtime_path"]), args.cache)
+                print(f"Molmo processor preflight passed (Transformers {MOLMO_RUNTIME['transformers']})", flush=True)
             if key == "moge":
                 config["third_party"] = {name: str(pinned_checkout(args.cache, name, uri, version))
                                          for name, (uri, version) in THIRD_PARTY.items()}
         except Exception as exc:
             config.update(available=False, error=str(exc))
+            if key == "molmo" and args.molmo != "disabled":
+                print(f"Molmo preparation failed: {exc}", file=sys.stderr, flush=True)
     return snapshots
 
 
@@ -188,7 +250,8 @@ def lane_root(run, lane_id, scope, videos, assets, env, args):
     for name in ("geo/out", "data/val/validation_videos", "preds", "models", "third_party",
                  "caw/sc/inputs", "caw/sc/out/val_ruler"):
         (root / name).mkdir(parents=True, exist_ok=True)
-    declared = {key: {k: v for k, v in asset.items() if k not in {"path", "third_party"}} for key, asset in assets.items()}
+    declared = {key: {k: v for k, v in asset.items() if k not in {"path", "third_party", "runtime_path"}}
+                for key, asset in assets.items()}
     # Model and dependency links are not included in archives.
     for asset in assets.values():
         if asset["available"]:
@@ -206,7 +269,8 @@ def lane_root(run, lane_id, scope, videos, assets, env, args):
     input_key = fingerprint([scope, videos, declared, args.molmo, env["versions"], hardware,
                              read_json(run / "config.json")["code_hash"]])
     return root, {"models": declared, "scope": [{"id": r["id"], "video_id": r["video_id"]} for r in scope],
-                  "input_key": input_key, "molmo": args.molmo}
+                  "input_key": input_key, "molmo": args.molmo,
+                  "molmo_runtime_path": assets.get("molmo", {}).get("runtime_path")}
 
 
 def read_fresh(root, questions, exit_code):

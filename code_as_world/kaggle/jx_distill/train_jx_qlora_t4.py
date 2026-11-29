@@ -9,7 +9,8 @@ from pathlib import Path
 
 from code_as_world.kaggle.artifacts import read_json, sha256, write_json
 
-from .common import FPS, FRAMES, MODEL, MODEL_REV, PIXELS, SEED, load_contract, metrics, read_csv, row_score
+from .common import (FPS, FRAMES, MODEL, MODEL_REV, PIXELS, SEED, git_commit, load_contract, metrics,
+                     read_csv, row_score)
 from .runtime import Encoder, generate, load_model, prepared, runtime
 
 ACCUMULATION = 8
@@ -131,12 +132,13 @@ def main():
     from transformers import get_cosine_schedule_with_warmup
 
     info = prepared(args.prepared)
+    current_commit = git_commit()
     sanity = args.scope == "sanity"
     if not sanity:
         if not args.sanity_receipt:
             raise ValueError("Full training requires the successful sanity receipt")
         receipt = read_json(args.sanity_receipt)
-        if receipt["status"] != "PASS" or receipt["prepared_files"] != info["files"] or receipt["commit"] != info["commit"]:
+        if receipt["status"] != "PASS" or receipt["prepared_files"] != info["files"] or receipt["commit"] != current_commit:
             raise ValueError("Sanity receipt must pass on this checkout and prepared split")
 
     rank, local_rank, device = runtime()
@@ -145,7 +147,7 @@ def main():
     dev = read_csv(args.prepared / ("sanity_dev.csv" if sanity else "teacher_dev_manifest.csv"))
     contract = load_contract(args.cache / "jx")
     model, processor, targets = load_model(args.cache / "model", local_rank, train=True)
-    encoder = Encoder(processor, device)
+    encoder = Encoder(processor, device, cache=args.cache)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=LR, weight_decay=0.01)
     epochs = 1 if sanity else 2
@@ -155,7 +157,8 @@ def main():
     scaler = torch.amp.GradScaler("cuda", init_scale=1024.0)
     ddp = DistributedDataParallel(model, device_ids=[local_rank], broadcast_buffers=False)
     output = args.output.resolve()
-    identity = {"scope": args.scope, "commit": info["commit"], "manifest_hashes": info["files"], "model": MODEL,
+    identity = {"scope": args.scope, "commit": current_commit, "prepared_commit": info["commit"],
+                "manifest_hashes": info["files"], "model": MODEL,
                 "revision": MODEL_REV, "frames": FRAMES, "sample_fps": FPS, "max_pixels": PIXELS, "lr": LR,
                 "effective_batch_size": EFFECTIVE_BATCH, "gradient_accumulation_steps": ACCUMULATION,
                 "epochs": epochs, "steps_per_epoch": epoch_steps, "target_modules": targets,
@@ -213,8 +216,8 @@ def main():
                                                   summaries[path.name]["all"]["coverage"], -int(path.name.split("-")[1])))
         chosen = {"checkpoint": best.name, "adapter_sha256": sha256(best / "adapter_model.safetensors"),
                   "adapter_config_sha256": sha256(best / "adapter_config.json"), "teacher_dev": summaries[best.name],
-                  "checkpoints": summaries, "commit": info["commit"], "prepared_files": info["files"],
-                  "scope": args.scope}
+                  "checkpoints": summaries, "commit": current_commit, "prepared_commit": info["commit"],
+                  "prepared_files": info["files"], "scope": args.scope}
         if sanity:
             gpu_evidence = {str(gpu): [read_json(output / "train_trace" / f"step-{s:05d}-gpu-{gpu}.json")
                                        for s in range(1, total_steps + 1)] for gpu in (0, 1)}

@@ -1,6 +1,8 @@
 # QuantiPhy với CAW-4B và JX QLoRA B
 
-Chạy `notebooks/quantiphy_jx_qlora_b_sanity_t4.ipynb` trên Kaggle với GPU T4 ×2 và Internet. Khi `sanity/selection.json` có `status=PASS`, chạy `notebooks/quantiphy_jx_qlora_b_full_t4.ipynb` trên cùng commit. Notebook full tự lặp lại sanity trước khi train và tự tải các snapshot công khai. Dùng secret `GITHUB_TOKEN` nếu GitHub repo private. Hai notebook mặc định đọc nhánh `main`.
+Khuyến nghị chạy 2 bước để tiết kiệm quota GPU và cố định 1 bộ split duy nhất cho mọi lượt thí nghiệm:
+1. Chạy `notebooks/quantiphy_jx_prepare_cpu.ipynb` trên Kaggle với **CPU-only** và Internet để lọc trùng, chia `train`/`teacher_dev` và xuất `manifests/` ra `/kaggle/working/manifests`.
+2. Gắn Output của notebook bước 1 làm Input cho `notebooks/quantiphy_jx_qlora_b_sanity_t4.ipynb` (GPU T4 ×2), điền đường dẫn vào `PREPARED_DIR` (ví dụ `/kaggle/input/.../manifests`). Khi `sanity/selection.json` có `status=PASS`, chạy `notebooks/quantiphy_jx_qlora_b_full_t4.ipynb` với cùng `PREPARED_DIR`. (Nếu để trống `PREPARED_DIR`, các notebook T4 vẫn tự chạy `prepare_jx_distill` như trước.) Dùng secret `GITHUB_TOKEN` nếu GitHub repo private. Các notebook mặc định đọc nhánh `main`.
 
 Pipeline có ba entry point trong `code_as_world.kaggle.jx_distill`.
 
