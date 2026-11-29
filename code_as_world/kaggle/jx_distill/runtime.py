@@ -69,6 +69,7 @@ def load_model(path, local_rank, train):
         if len(names) != 248 or {name.rsplit(".", 1)[1] for name in names} != TARGETS:
             raise ValueError(f"Unexpected CAW LoRA modules ({len(names)}): {names}")
         model.config.use_cache = False
+        model.enable_input_require_grads()
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, lora_dropout=0.05, bias="none",
                                                  task_type="CAUSAL_LM", target_modules=names,
@@ -110,12 +111,27 @@ def decoded_video(path, expected_sha, requested_times):
             raise ValueError(f"Unreadable training video: {path}")
         indices = frame_indices(count, fps, requested_times)
         frames = []
+        seek_failed = False
         for index in indices:
             cap.set(cv2.CAP_PROP_POS_FRAMES, index)
             ok, frame = cap.read()
-            if not ok:
-                raise ValueError(f"Cannot decode frame {index} in {path}")
+            if not ok or frame is None:
+                seek_failed = True
+                break
             frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if seek_failed:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            all_frames = []
+            while True:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                all_frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            if not all_frames:
+                raise ValueError(f"Cannot decode any frame in {path}")
+            count = len(all_frames)
+            indices = frame_indices(count, fps, requested_times)
+            frames = [all_frames[index] for index in indices]
         return np.stack(frames), indices, fps, count
     finally:
         cap.release()

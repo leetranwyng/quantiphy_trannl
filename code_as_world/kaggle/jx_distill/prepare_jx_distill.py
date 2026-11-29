@@ -228,6 +228,7 @@ def main():
                "validation_without_unique_unit": [row["id"] for row in val.values() if not row["unit"]],
                "valid_teacher_labels": len(valid), "invalid_labels": dict(Counter(row["reason"] for row in invalid)),
                "excluded_rows": len({row["id"] for row in excluded}), "overlap_candidates": len(evidence),
+               "low_contrast_videos": sorted(key for key, entry in inventory.items() if entry.get("low_contrast_audit")),
                "split": {name: {"rows": len(rows), "video_groups": len({row["video_group"] for row in rows}),
                                 "by_group": dict(Counter(row["group"] for row in rows))}
                          for name, rows in (("train", train), ("teacher_dev", dev), ("evaluation", eval_rows))},
