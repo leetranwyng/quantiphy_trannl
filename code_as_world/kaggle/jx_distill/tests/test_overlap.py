@@ -94,6 +94,42 @@ class OverlapAuditTests(unittest.TestCase):
             groups, _ = group_clips(videos, {})
             self.assertNotEqual(groups["test:flat_dark"], groups["validation:flat_bright"])
 
+    def test_center_crop_duplicate_matches_and_cross_source_skips_auto_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            x = np.linspace(0, 255, 160, dtype=np.uint8)
+            full_frames, cropped_frames = [], []
+            for t in range(12):
+                img = np.zeros((120, 160, 3), dtype=np.uint8)
+                img[:, :, 0] = np.roll(x, t * 5)[None, :]
+                img[:, :, 1] = np.roll(x[::-1], t * 3)[None, :]
+                img[25:95, 35 + t * 3:75 + t * 3, 2] = 220
+                full_frames.append(img)
+                cropped_frames.append(img[round(120 * 0.15):round(120 * 0.85),
+                                          round(160 * 0.15):round(160 * 0.85)])
+            p_full, p_crop = root / "captured_0001.mp4", root / "captured_0002.mp4"
+            _write_video(p_full, full_frames)
+            _write_video(p_crop, cropped_frames)
+            fp_full = fingerprint_video(p_full)
+            fp_crop = fingerprint_video(p_crop)
+            # Same source prefix -> auto-grouped via full-frame vs center-crop 256-bit dHash
+            same_source = {
+                "test:captured_0001": {"video_id": "captured_0001", "sha256": "aaa", **fp_full},
+                "validation:captured_0002": {"video_id": "captured_0002", "sha256": "bbb", **fp_crop},
+            }
+            groups, audit = group_clips(same_source, {})
+            self.assertEqual(groups["test:captured_0001"], groups["validation:captured_0002"])
+            self.assertEqual(audit[0]["decision"], "grouped_automatically")
+
+            # Different source prefixes -> logged for audit as skipped_cross_source, not auto-chained
+            cross_source = {
+                "test:captured_0001": {"video_id": "captured_0001", "sha256": "aaa", **fp_full},
+                "validation:simulation_0098": {"video_id": "simulation_0098", "sha256": "bbb", **fp_crop},
+            }
+            groups_x, audit_x = group_clips(cross_source, {})
+            self.assertNotEqual(groups_x["test:captured_0001"], groups_x["validation:simulation_0098"])
+            self.assertEqual(audit_x[0]["decision"], "skipped_cross_source")
+
 
 if __name__ == "__main__":
     unittest.main()

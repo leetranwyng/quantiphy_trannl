@@ -12,12 +12,15 @@ def _extract_signatures(frames, min_std):
     signatures = []
     for index, image in frames:
         h, w = image.shape[:2]
-        views = [image]
-        for dx, dy in ((0.15, 0.15), (0, 0), (0.30, 0), (0, 0.30), (0.30, 0.30)):
-            views.append(image[round(h * dy):round(h * (dy + 0.70)),
-                               round(w * dx):round(w * (dx + 0.70))])
+        # Full-frame and 70% center-crop only (avoid background-only corner crops).
+        views = (
+            image,
+            image[round(h * 0.15):round(h * 0.85), round(w * 0.15):round(w * 0.85)],
+        )
         for view in views:
-            gray = cv2.resize(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY), (9, 8), interpolation=cv2.INTER_AREA)
+            if view.size == 0:
+                continue
+            gray = cv2.resize(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY), (17, 16), interpolation=cv2.INTER_AREA)
             if float(gray.std()) < min_std:
                 continue
             binary = np.packbits(gray[:, 1:] > gray[:, :-1])
@@ -64,23 +67,41 @@ def fingerprint_video(path):
         cap.release()
 
 
+def _longest_ordered_chain(pairs):
+    ordered = sorted(pairs)
+    dp = [1] * len(ordered)
+    for i in range(len(ordered)):
+        a_i, b_i = ordered[i]
+        for j in range(i):
+            a_j, b_j = ordered[j]
+            if a_j < a_i and b_j < b_i and dp[j] + 1 > dp[i]:
+                dp[i] = dp[j] + 1
+    return max(dp, default=0)
+
+
+def _source_prefix(video_id):
+    return clip_id(video_id).split("_", 1)[0]
+
+
 def visual_matches(videos):
-    # Search four independent hash bands, then demand two ordered frame matches.
+    # 256-bit dHash indexed into 16 independent 16-bit bands (exact recall for Hamming <= 15).
     index = defaultdict(list)
     matches = defaultdict(set)
+    distinct_frames = {name: len({s[0] for s in entry["signatures"]}) for name, entry in videos.items()}
     for name, entry in sorted(videos.items()):
         for frame, signature, mean in entry["signatures"]:
-            bands = [(shift, (signature >> shift) & 65535) for shift in range(0, 64, 16)]
+            bands = [(shift, (signature >> shift) & 65535) for shift in range(0, 256, 16)]
             for band in bands:
                 for other, old_frame, old_signature, old_mean in index[band]:
                     if other == name or (frame, old_frame) in matches.get((name, other), ()):
                         continue
-                    if ((signature ^ old_signature).bit_count() <= 7
-                            and max(abs(a - b) for a, b in zip(mean, old_mean)) <= 22):
+                    if ((signature ^ old_signature).bit_count() <= 15
+                            and max(abs(a - b) for a, b in zip(mean, old_mean)) <= 12.0):
                         matches[name, other].add((frame, old_frame))
                 index[band].append((name, frame, signature, mean))
     for (name, other), frames in sorted(matches.items()):
-        if any(a < c and b < d for a, b in frames for c, d in frames):
+        required = min(4, distinct_frames[name], distinct_frames[other])
+        if required >= 2 and _longest_ordered_chain(frames) >= required:
             yield name, other, sorted(frames)
 
 
@@ -117,8 +138,15 @@ def group_clips(videos, reviews):
             evidence.setdefault(pair, {"reasons": [], "frame_matches": []})["reasons"].append("manual_match")
     audit = []
     for (a, b), entry in sorted(evidence.items()):
-        decision = reviews.get((a, b), "grouped_automatically")
-        if decision != "distinct":
+        perceptual_only = entry["reasons"] == ["perceptual_frames"]
+        cross_source = _source_prefix(videos[a]["video_id"]) != _source_prefix(videos[b]["video_id"])
+        if (a, b) in reviews:
+            decision = reviews[(a, b)]
+        elif perceptual_only and cross_source:
+            decision = "skipped_cross_source"
+        else:
+            decision = "grouped_automatically"
+        if decision in ("grouped_automatically", "same"):
             connect(a, b)
         audit.append({"a": a, "b": b, "decision": decision, **entry})
     return {name: root(name) for name in videos}, audit
