@@ -18,6 +18,8 @@ from .common import (FPS, FRAMES, MODEL, MODEL_REV, MODEL_SHA, PIXELS, TEST_REV,
 TARGETS = {"q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "gate_proj", "down_proj",
            "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b", "out_proj"}
 TIME = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)\s*(?:seconds?\b|s\b)(?!\s*\^)", re.I)
+JX_INFERENCE_FRAMES = 32
+JX_INFERENCE_PIXELS = 262144
 
 
 def prepared(path):
@@ -209,11 +211,38 @@ def decoded_video(path, expected_sha, requested_times):
         cap.release()
 
 
+@functools.lru_cache(maxsize=4)
+def decoded_jx_inference_video(path, expected_sha):
+    from decord import VideoReader, cpu
+    from qwen_vl_utils import fetch_video
+
+    if sha256(Path(path)) != expected_sha:
+        raise ValueError(f"Video changed since preparation: {path}")
+    reader = VideoReader(path, ctx=cpu(0), num_threads=1)
+    frame_count = len(reader)
+    fps = float(reader.get_avg_fps())
+    del reader
+    nframes = min(JX_INFERENCE_FRAMES, frame_count // 2 * 2)
+    if nframes < 2:
+        raise ValueError(f"JX inference sampler requires at least two source frames: {path}")
+    # Match the published infer.py, where explicit nframes takes precedence over video_fps.
+    (frames, metadata), _ = fetch_video(
+        dict(video=path, min_pixels=0, max_pixels=JX_INFERENCE_PIXELS, video_fps=2.0, nframes=nframes),
+        return_video_sample_fps=True, return_video_metadata=True,
+    )
+    metadata = {key: value for key, value in dict(metadata).items()
+                if key in {"total_num_frames", "fps", "width", "height", "duration", "video_backend", "frames_indices"}}
+    metadata["frames_indices"] = [int(index) for index in metadata["frames_indices"]]
+    video = frames.permute(0, 2, 3, 1).cpu().numpy().astype(np.uint8)
+    return video, metadata, fps
+
+
 class Encoder:
-    def __init__(self, processor, device, cache=None):
+    def __init__(self, processor, device, cache=None, *, jx_inference_video=False):
         self.processor = processor
         self.device = device
         self.cache = Path(cache).resolve() if cache is not None else None
+        self.jx_inference_video = jx_inference_video
         self.template = Template(upstream.FORMAT_PROMPT.read_text(encoding="utf-8"))
 
     def inputs(self, row, clarification=None):
@@ -221,26 +250,38 @@ class Encoder:
 
         times = tuple(float(value) for value in TIME.findall(row["question"]))
         video_path = resolve_video_path(row, self.cache)
-        video, indices, fps, count = decoded_video(video_path, row["video_sha256"], times)
+        if self.jx_inference_video:
+            video, metadata, fps = decoded_jx_inference_video(video_path, row["video_sha256"])
+            metadata = {**metadata, "fps": upstream._positive_float(row["fps"]) or 24.0,
+                        "frames_indices": metadata["frames_indices"].copy()}
+            indices = metadata["frames_indices"]
+            video_options = {}
+        else:
+            video, indices, fps, count = decoded_video(video_path, row["video_sha256"], times)
+            metadata = {"frames_indices": indices.copy(), "fps": fps, "total_num_frames": count}
+            video_options = {"size": {"shortest_edge": 1024, "longest_edge": PIXELS * len(video)}}
         user = upstream._message_content(row, self.template)
         if clarification:
             user.append({"type": "text", "text": "\n" + clarification})
         messages = [{"role": "system", "content": upstream.SYSTEM_PROMPT}, {"role": "user", "content": user}]
         prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False,
                                                     enable_thinking=False) + "<think>\n\n</think>\n\n"
-        metadata = {"frames_indices": indices.copy(), "fps": fps, "total_num_frames": count}
         features = self.processor(text=prompt, videos=[video], return_tensors="pt",
                                   videos_kwargs={"return_metadata": True, "do_sample_frames": False,
-                                                 "video_metadata": [metadata],
-                                                 "size": {"shortest_edge": 1024, "longest_edge": PIXELS * len(video)}})
+                                                 "video_metadata": [metadata], **video_options})
         inputs = {key: value.to(self.device, dtype=torch.float16 if key == "pixel_values_videos" else value.dtype)
                   for key, value in features.items() if isinstance(value, torch.Tensor)}
         grid = inputs["video_grid_thw"][0].tolist()
         patch = self.processor.video_processor.patch_size
-        if grid[1] * grid[2] * patch**2 > PIXELS:
+        actual_pixels = grid[1] * grid[2] * patch**2
+        processed_frames = grid[0] * self.processor.video_processor.temporal_patch_size
+        if not self.jx_inference_video and actual_pixels > PIXELS:
             raise ValueError(f"Processor exceeded frame pixel budget for {row['id']}: {grid}")
         trace = {"prompt": prompt, "frame_indices": indices, "frame_timestamps": [index / fps for index in indices],
-                 "video_fps": fps, "video_grid_thw": grid, "input_tokens": inputs["input_ids"].shape[1],
+                 "video_fps": fps, "processor_timestamp_fps": metadata["fps"], "video_grid_thw": grid,
+                 "input_tokens": inputs["input_ids"].shape[1], "decoded_pixels_per_frame": video.shape[1] * video.shape[2],
+                 "processed_frames": processed_frames, "pixels_per_frame": actual_pixels,
+                 "distinct_source_frames": len(set(indices)),
                  "requested_timestamps": times, "nearest_frame_error_seconds": {
                      str(time): min(abs(time - index / fps) for index in indices) for time in times}}
         return inputs, trace

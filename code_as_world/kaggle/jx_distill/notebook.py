@@ -28,7 +28,10 @@ def main():
     parser.add_argument("--prepared", type=Path, help="Prebuilt manifests directory from an offline/CPU prepare run")
     parser.add_argument("--review", type=Path)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--jx-inference-video", action="store_true", dest="jx_inference_video")
     args = parser.parse_args()
+    if args.jx_inference_video and (args.scope != "sanity" or args.prepare_only):
+        parser.error("--jx-inference-video requires a training sanity run")
 
     import torch
 
@@ -52,7 +55,8 @@ def main():
     model_snapshot(cache)
     shared = ["--cache", cache, "--prepared", manifests]
     sanity = output / "sanity"
-    run_module("train_jx_qlora_t4", [*shared, "--scope", "sanity", "--output", sanity], distributed=True)
+    video_profile = ["--jx-inference-video"] if args.jx_inference_video else []
+    run_module("train_jx_qlora_t4", [*shared, "--scope", "sanity", "--output", sanity, *video_profile], distributed=True)
     receipt = sanity / "selection.json"
     if read_json(receipt)["status"] != "PASS":
         raise RuntimeError("Configuration B failed sanity checks")

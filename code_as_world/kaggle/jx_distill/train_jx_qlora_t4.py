@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import random
 import tempfile
 from contextlib import nullcontext
@@ -11,7 +12,7 @@ from code_as_world.kaggle.artifacts import read_json, sha256, write_json
 
 from .common import (FPS, FRAMES, MODEL, MODEL_REV, PIXELS, SEED, git_commit, load_contract, metrics,
                      read_csv, row_score)
-from .runtime import Encoder, generate, load_model, prepared, runtime
+from .runtime import JX_INFERENCE_FRAMES, JX_INFERENCE_PIXELS, Encoder, generate, load_model, prepared, runtime
 
 ACCUMULATION = 8
 EFFECTIVE_BATCH = 16
@@ -60,6 +61,9 @@ def optimizer_step(batch, ddp, encoder, optimizer, scaler, trainable, device, se
             sync = ddp.no_sync() if index < len(batch) - 1 else nullcontext()
             with sync:
                 inputs, targets, details = encoder.supervised(row)
+                if encoder.jx_inference_video:
+                    print(f"GPU {device.index} JX video question {row['id']}: {details['processed_frames']} frames × "
+                          f"{details['pixels_per_frame']} pixels, {details['input_tokens']} input tokens", flush=True)
                 with torch.autocast("cuda", dtype=torch.float16):
                     # Suffix-only causal loss also avoids allocating vocab logits for every video token.
                     logits = ddp(**inputs, use_cache=False, logits_to_keep=targets.shape[1] + 1).logits
@@ -84,7 +88,8 @@ def optimizer_step(batch, ddp, encoder, optimizer, scaler, trainable, device, se
             changed = not torch.equal(before, tracked.detach()) if before is not None else None
             return {"gradient_norm": norm, "optimizer_changed_weight": changed,
                     "scaler": scaler.get_scale(), "fp16_retries": attempt,
-                    "peak_allocated_bytes": torch.cuda.max_memory_allocated(device), "microbatches": trace}
+                    "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+                    "peak_reserved_bytes": torch.cuda.max_memory_reserved(device), "microbatches": trace}
     raise FloatingPointError("FP16 gradient overflow persisted after 10 attempts")
 
 
@@ -124,7 +129,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--scope", choices=("sanity", "full"), required=True)
     parser.add_argument("--sanity-receipt", type=Path)
+    parser.add_argument("--jx-inference-video", action="store_true", dest="jx_inference_video",
+                        help="Use the published JX inference video sampler during sanity training")
     args = parser.parse_args()
+    if args.jx_inference_video and args.scope != "sanity":
+        parser.error("--jx-inference-video requires --scope sanity")
+
+    if args.jx_inference_video:
+        os.environ["FORCE_QWENVL_VIDEO_READER"] = "decord"
 
     import torch
     import torch.distributed as dist
@@ -147,7 +159,7 @@ def main():
     dev = read_csv(args.prepared / ("sanity_dev.csv" if sanity else "teacher_dev_manifest.csv"))
     contract = load_contract(args.cache / "jx")
     model, processor, targets = load_model(args.cache / "model", local_rank, train=True)
-    encoder = Encoder(processor, device, cache=args.cache)
+    encoder = Encoder(processor, device, cache=args.cache, jx_inference_video=args.jx_inference_video)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=LR, weight_decay=0.01)
     epochs = 1 if sanity else 2
@@ -165,6 +177,9 @@ def main():
                 "trainable_parameters": sum(parameter.numel() for parameter in trainable),
                 "gradient_checkpointing": True, "optimizer": "AdamW", "weight_decay": 0.01,
                 "warmup_fraction": 0.05, "gradient_clip": 1.0, "scheduler": "cosine", "precision": "NF4/fp16"}
+    if args.jx_inference_video:
+        identity.update(frames=JX_INFERENCE_FRAMES, max_pixels=JX_INFERENCE_PIXELS, sample_fps=None,
+                        video_sampling="jx_inference_decord", video_fps_argument=2.0)
     if rank == 0:
         print(f"Trainable LoRA parameters: {identity['trainable_parameters']}; projection modules: {len(targets)}", flush=True)
         if (output / "run.json").exists() and read_json(output / "run.json") != identity:
@@ -189,8 +204,16 @@ def main():
                 continue
             ddp.train()
             rate = scheduler.get_last_lr()[0]
-            trace = optimizer_step(batch, ddp, encoder, optimizer, scaler, trainable, device,
-                                   SEED + expected_step * 2 + rank, verify_update=sanity)
+            try:
+                trace = optimizer_step(batch, ddp, encoder, optimizer, scaler, trainable, device,
+                                       SEED + expected_step * 2 + rank, verify_update=sanity)
+            except torch.cuda.OutOfMemoryError as error:
+                if args.jx_inference_video:
+                    write_json(output / f"oom_gpu_{rank}.json", {"rank": rank, "step": expected_step,
+                               "max_frames": JX_INFERENCE_FRAMES, "max_pixels": JX_INFERENCE_PIXELS,
+                               "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+                               "peak_reserved_bytes": torch.cuda.max_memory_reserved(device), "error": str(error)})
+                raise
             scheduler.step()
             step = expected_step
             trace.update(step=step, rank=rank, lr=rate)
@@ -229,6 +252,18 @@ def main():
             chosen.update(status="PASS", gpus={gpu: {"name": torch.cuda.get_device_name(int(gpu)), "steps": len(traces),
                           "peak_allocated_bytes": max(t["peak_allocated_bytes"] for t in traces)}
                           for gpu, traces in gpu_evidence.items()})
+            if args.jx_inference_video:
+                chosen["jx_inference_video"] = {"max_frames": JX_INFERENCE_FRAMES, "max_pixels": JX_INFERENCE_PIXELS}
+                for gpu, traces in gpu_evidence.items():
+                    microbatches = [row for step_trace in traces for row in step_trace["microbatches"]]
+                    chosen["gpus"][gpu].update(
+                        peak_reserved_bytes=max(t["peak_reserved_bytes"] for t in traces),
+                        max_input_tokens=max(row["input_tokens"] for row in microbatches),
+                        min_distinct_source_frames=min(row["distinct_source_frames"] for row in microbatches),
+                        max_processed_frames=max(row["processed_frames"] for row in microbatches),
+                        max_pixels_per_frame=max(row["pixels_per_frame"] for row in microbatches),
+                        real_weight_updates=sum(bool(t["optimizer_changed_weight"]) for t in traces),
+                    )
         write_json(output / "selection.json", chosen)
     dist.barrier()
     dist.destroy_process_group()
