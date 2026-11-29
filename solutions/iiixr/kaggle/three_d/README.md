@@ -5,9 +5,13 @@ Full gồm **90 câu trên 12 video**, chia thành 43 S3, 21 V3 và 26 A3. Sanit
 ## Chạy trên Kaggle
 
 1. Push toàn bộ thay đổi IIIXR 3D lên `main`, rồi import [sanity](../iiixr_3d_sanity_t4.ipynb) hoặc [full](../iiixr_3d_full_t4.ipynb). Notebook lấy checkout mới từ GitHub mỗi lần chạy. `REPO_REVISION` mặc định là `main` và có thể đặt thành SHA để tái lập.
-2. Bật **Internet** và để trống **Kaggle Inputs**. Notebook tải metadata và các clip cần thiết từ snapshot Hugging Face đã pin. Sanity mặc định chạy `replay` trên CPU. Full mặc định chạy `fresh`, tải model và dùng **GPU T4 x2**. Nếu repo GitHub private, thêm token có quyền đọc repo vào Kaggle Secrets và điền tên secret vào `GITHUB_SECRET`.
+2. Bật **Internet** và để trống **Kaggle Inputs**. Notebook tải metadata và các clip cần thiết từ snapshot Hugging Face đã pin. Sanity mặc định chạy `replay` trên CPU để kiểm tra dữ liệu. Đặt `MODE = "fresh"` trong sanity và chọn **GPU T4 x2** để kiểm tra cả chuỗi inference trước khi chạy full. Full mặc định chạy `fresh`. Nếu repo GitHub private, thêm token có quyền đọc repo vào Kaggle Secrets và điền tên secret vào `GITHUB_SECRET`.
 3. Tải `iiixr_3d.zip` theo đường dẫn notebook in ra. Giải nén, rồi mở `run/index.html`. Khi có track, viewer vẽ bbox màu, track ID và timestamp trên video. Mục **Decision and stage artifacts** chứa candidate, lý do từ chối, prompt, phản hồi và liên kết mảng. Replay có video và dữ liệu theo câu đã phát hành. Bản upstream thiếu track, MoGe và trace model của các clip validation này.
 4. Khi tiếp tục phiên trước, đặt `RESUME` đến `iiixr_3d_checkpoint.zip` hoặc archive fresh trước đó. Giữ nguyên code, phạm vi, shard và profile. Checkpoint mặc định cập nhật sau mỗi 600 giây. Chia theo video bằng `SHARDS` và `SHARD` nếu chạy qua nhiều phiên. Khi chạy lại notebook với cùng `OUTPUT`, launcher cấp thư mục con riêng và in đường dẫn mới.
+
+Fresh chạy Qwen video QA trước tracking và MoGe để phát hiện lỗi đầu vào video sớm. Khi worker lỗi, tab Logs in tên stage, đoạn cuối của traceback và đường dẫn log đầy đủ. Notebook fresh báo lỗi nếu số câu có dự đoán thấp hơn số câu yêu cầu và in ID đầu tiên bị thiếu. Archive vẫn được xuất khi workflow hoàn thành bước đóng gói.
+
+Trên T4, Qwen video QA giữ nguyên các frame đã lấy mẫu và timestamp, rồi giảm độ phân giải theo ngân sách tối đa 3.072 token video. Nếu CUDA hết VRAM, thử lại cùng câu ở 1.536 rồi 768 token. Trace ghi ngân sách, số token thực tế và lưới video của từng lần thử.
 
 ```bash
 python -m solutions.iiixr.kaggle.three_d.workflow --scope full --mode replay \

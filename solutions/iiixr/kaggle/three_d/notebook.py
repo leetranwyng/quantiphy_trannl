@@ -29,9 +29,12 @@ def launch(source, config):
                     for row in questions if row["clip"]["status"] != "ok"}
     if failed_clips:
         raise RuntimeError(f"Validation clips unavailable. Check Kaggle Internet and the pinned Hugging Face files: {failed_clips}")
-    if config["MODE"] == "fresh" and not evaluation["all"]["covered"]:
+    coverage = evaluation["all"]
+    if config["MODE"] == "fresh" and coverage["covered"] != coverage["n"]:
         predictions = json.loads((output / "run/predictions_locked.json").read_text(encoding="utf-8"))
-        first = predictions["predictions"][0]
-        raise RuntimeError(f"Fresh inference produced no predictions. First failure in {first['stage']}: "
-                           f"{first.get('reason')}. See the archived environment and worker logs.")
+        first = next(p for p in predictions["predictions"] if p["parsed_value"] is None)
+        detail = first.get("reason") or first.get("decision", {}).get("meas_why")
+        raise RuntimeError(f"Fresh coverage {coverage['covered']}/{coverage['n']}. "
+                           f"First missing prediction: question {first['id']}, stage {first['stage']}. "
+                           f"{detail or 'See the decision in the run archive.'}")
     return evaluation

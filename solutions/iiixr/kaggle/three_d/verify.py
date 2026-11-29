@@ -73,7 +73,9 @@ def check(run):
                 raise ValueError(f"Invalid event {event}: {pred['id']}")
         if cfg["mode"] == "fresh" and success:
             chain = [by_event[event] for event in pred["lineage"]]
-            if not chain or chain[0]["stage"] != "parse" or chain[-1]["stage"] != "person_focal_merge":
+            names = [stage["stage"] for stage in chain]
+            if (not names or names[0] not in {"parse", "qwen_fallback"}
+                    or names[-1] != "person_focal_merge" or not {"parse", "qwen_fallback"}.issubset(names)):
                 raise ValueError(f"Fresh prediction lacks a full chain: {pred['id']}")
             root = pred["worker"]
             inp = f"{root}/data/val/validation_dataset.csv"

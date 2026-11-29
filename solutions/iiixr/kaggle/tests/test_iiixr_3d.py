@@ -114,7 +114,9 @@ class ThreeDTests(unittest.TestCase):
         script.write_text("from pathlib import Path\nPath('result.txt').write_text('partial')\nraise RuntimeError('crash')",
                           encoding="utf-8")
         config = {"scope": [], "gpu": "", "models": {}, "input_key": "test"}
-        self.assertFalse(worker.Stages(lane, config).run("probe", "probe.py", outputs=("result.txt",)))
+        failed = worker.Stages(lane, config)
+        self.assertFalse(failed.run("probe", "probe.py", outputs=("result.txt",)))
+        self.assertIn("RuntimeError: crash", failed.records[0]["log_tail"])
         script.write_text("from pathlib import Path\nassert not Path('result.txt').exists()\nPath('result.txt').write_text('done')",
                           encoding="utf-8")
         self.assertTrue(worker.Stages(lane, config).run("probe", "probe.py", outputs=("result.txt",)))
@@ -130,6 +132,42 @@ class ThreeDTests(unittest.TestCase):
         with self.assertRaisesRegex(Exception, "zip file"):
             workflow.extract_run(checkpoint, self.root / "bad")
 
+    def test_fresh_chain_patches_both_validation_track_variants(self):
+        worker.stage_sources(self.root)
+        (self.root / "models").mkdir()
+        output = self.root / "geo/out"
+        for filename in ("movers_val.json", "movertracks_val.json"):
+            write_json_atomic(output / filename, {})
+        (output / "parse_val_v2.jsonl").touch()
+        for variant in ("v2mo", "v3ntmo"):
+            write_json_atomic(output / f"tracks_val_{variant}" / "clip.json", {"variant": variant})
+
+        run_stage = worker.Stages.run
+
+        def run_through_patches(stages, name, script, *args, **kwargs):
+            if script == "geo/patch_movers.py":
+                return run_stage(stages, name, script, *args, **kwargs)
+            if name == "sa2va":
+                raise RuntimeError("fixture stops after mover patches")
+            return True
+
+        config = {"scope": [], "gpu": "", "models": {}, "input_key": "mover_patch_fixture"}
+        with patch.object(worker.Stages, "run", run_through_patches):
+            result = worker.run_chain(self.root, config)
+        self.assertEqual(result["error"], "fixture stops after mover patches")
+        for source, dest in (("v2mo", "v2mv"), ("v3ntmo", "v3ntmv")):
+            self.assertEqual(read_json(output / f"tracks_val_{dest}" / "clip.json"), {"variant": source})
+
+    def test_qwen_video_failure_surfaces_before_tracking(self):
+        config = {
+            "scope": [], "gpu": "0", "input_key": "qwen_failure_fixture",
+            "models": {"qwen": {"available": False, "error": "fixture model download error"}},
+        }
+        result = worker.run_chain(self.root, config)
+        self.assertEqual([stage["stage"] for stage in result["stages"]], ["qwen_fallback"])
+        self.assertIn("qwen_fallback: Model or dependency unavailable", result["error"])
+        self.assertIn("fixture model download error", result["error"])
+
     def test_qwen_video_metadata_sanitization_and_media_dedup(self):
         import torch
         from transformers.feature_extraction_utils import BatchFeature
@@ -140,14 +178,11 @@ class ThreeDTests(unittest.TestCase):
         video_proc = Qwen3VLVideoProcessor()
 
         class RealVideoProcWrapper:
-            def __call__(self, *, text, videos=None, video_metadata=None, do_sample_frames=None, **kwargs):
+            video_processor = video_proc
+
+            def __call__(self, *, text, videos=None, videos_kwargs=None, **kwargs):
                 # Exercises actual transformers 5.x Qwen3VLVideoProcessor -> make_batched_metadata -> VideoMetadata
-                vid_out = video_proc(
-                    videos=videos,
-                    video_metadata=video_metadata,
-                    do_sample_frames=do_sample_frames,
-                    return_tensors="pt",
-                )
+                vid_out = self.video_processor(videos=videos, **videos_kwargs, return_tensors="pt")
                 tok_len = 8 + len(text[0]) % 5
                 return BatchFeature(
                     data={
@@ -163,14 +198,19 @@ class ThreeDTests(unittest.TestCase):
 
         class DummyModel:
             device = torch.device("cpu")
+            token_limit = None
 
             def generate(self, **kwargs):
+                tokens = int(kwargs["video_grid_thw"].prod(dim=-1).sum().item()) // video_proc.merge_size ** 2
+                if self.token_limit is not None and tokens > self.token_limit:
+                    raise torch.cuda.OutOfMemoryError("simulated attention allocation")
                 inp = kwargs["input_ids"]
                 extra = torch.tensor([[42, 43]], dtype=torch.long)
                 return torch.cat([inp, extra], dim=1)
 
         qwen = trace.Qwen.__new__(trace.Qwen)
         qwen.config = {}
+        qwen._video_frames = None
         qwen._video_blob_cache = {}
         qwen.processor = RealVideoProcWrapper()
         qwen.model = DummyModel()
@@ -210,6 +250,25 @@ class ThreeDTests(unittest.TestCase):
         self.assertEqual(calls[0]["media_artifact"], calls[1]["media_artifact"])
         npz_files = list((trace_dir / "arrays").glob("*.npz"))
         self.assertEqual(len(npz_files), 3)  # 2 small token blobs + 1 shared video pixel blob
+
+        retry_dir = self.root / "qwen_retry"
+        retry_dir.mkdir()
+        qwen._video_frames = None
+        qwen.model.token_limit = 48
+        with (patch.dict(os.environ, {"IIIXR_TRACE_DIR": str(retry_dir), "IIIXR_STAGE_EVENT": "evt-retry-test"}),
+              patch.object(trace, "VIDEO_TOKEN_BUDGETS", (96, 48, 24)),
+              patch.object(torch.cuda, "empty_cache") as empty_cache):
+            outs = qwen.generate(reqs[:1], sp)
+        empty_cache.assert_called_once()
+        self.assertEqual(outs[0].outputs[0].text, "2.5 m")
+        attempts = [json.loads(line) for line in (retry_dir / "calls.jsonl").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([a["kind"] for a in attempts], ["generation_error", "generation"])
+        self.assertEqual([a["video_token_budget"] for a in attempts], [96, 48])
+        self.assertTrue(48 < attempts[0]["video_tokens"] <= 96)
+        self.assertLessEqual(attempts[1]["video_tokens"], 48)
+        for attempt in attempts:
+            self.assertEqual(attempt["media_metadata"]["frames_indices"], [0, 12, 24, 36])
+            self.assertEqual(attempt["video_grid_thw"][0][0], len(frames) // video_proc.temporal_patch_size)
 
     def test_spaced_captured_0041x_staging_fail_fast_and_full_3d_replay(self):
         caw_tar = REPO_ROOT / "quantiphy_full.tar"

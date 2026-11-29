@@ -264,7 +264,9 @@ class Stages:
             with log_path.open("w", encoding="utf-8") as out, err_path.open("w", encoding="utf-8") as err:
                 unavailable = [m for m in models if m != "molmo" and not cfg["models"].get(m, {}).get("available")]
                 if unavailable:
-                    raise RuntimeError(f"Model or dependency unavailable: {', '.join(unavailable)}")
+                    details = "; ".join(f"{m}: {cfg['models'].get(m, {}).get('error', 'no asset metadata')}"
+                                        for m in unavailable)
+                    raise RuntimeError(f"Model or dependency unavailable: {details}")
                 if "molmo" in models and not cfg["models"].get("molmo", {}).get("available"):
                     env["IIIXR_MOLMO"] = "disabled"
                 proc = subprocess.run(command, cwd=root, env=env, stdout=out, stderr=err, check=False)
@@ -278,6 +280,11 @@ class Stages:
             record.update(status="error", error=str(exc))
         report = log_path.read_text(encoding="utf-8", errors="replace")
         error_output = err_path.read_text(encoding="utf-8", errors="replace")
+        if record["status"] == "error":
+            detail = error_output.strip() or report.strip()
+            record["log_tail"] = "\n".join(detail.splitlines()[-18:])[-5000:]
+            print(f"[{root.name}/{name}] {record['error']}\n"
+                  f"{record['log_tail']}\nWorker logs: {err_path} | {log_path}", file=sys.stderr, flush=True)
         record["gpu_usage"] = [json.loads(line.removeprefix("IIIXR_GPU_USAGE ")) for line in report.splitlines()
                                if line.startswith("IIIXR_GPU_USAGE ")]
         record.update(end=time.time(), duration_sec=time.time() - event_started, attempt=attempts,
@@ -311,7 +318,8 @@ def run_chain(root, config):
 
     def require(result):
         if not result:
-            raise RuntimeError(stages.records[-1]["stage"])
+            failed = stages.records[-1]
+            raise RuntimeError(f"{failed['stage']}: {failed['error']}")
 
     def measure(label, tag, tracks="v2", *, parse_tag="", options=FLAGS):
         output = f"geo/out/meas_val_v2{tag}.csv"
@@ -349,6 +357,11 @@ def run_chain(root, config):
         ruler_and_scene(tag, {**flags, **SELF})
 
     try:
+        # Video QA only needs the staged clips and questions. Run it before the
+        # heavier tracking and depth stages so sanity exposes video failures early.
+        require(run("qwen_fallback", "tools/run_vlm.py", ("--split", "val", "--mode", "video", "--out",
+                    "preds/val_qwen3vl8b_video.csv", "--chunk_videos", "1"), models=("qwen",),
+                    outputs=tuple(f"preds/val_qwen3vl8b_video{k}" for k in (".csv", "_raw.csv", "_info.json"))))
         require(run("parse", "geo/parse.py", models=("qwen",),
                     outputs=("geo/out/parse_val.jsonl", "geo/out/llm_parse_val.jsonl")))
         require(run("parse_v2", "geo/parse_v2.py", outputs=(PARSE,)))
@@ -365,9 +378,6 @@ def run_chain(root, config):
                     models=("sam2",), outputs=(V3,)))
         require(run("prior_copy", "tools/heuristic.py",
                     outputs=tuple(f"preds/val_{k}.csv" for k in ("h0_const1", "h1_prior_copy", "h2_prior_dur"))))
-        require(run("qwen_fallback", "tools/run_vlm.py", ("--split", "val", "--mode", "video", "--out",
-                    "preds/val_qwen3vl8b_video.csv", "--chunk_videos", "1"), models=("qwen",),
-                    outputs=tuple(f"preds/val_qwen3vl8b_video{k}" for k in (".csv", "_raw.csv", "_info.json"))))
         measure("bootstrap_movers", "_v3m_rrj5plm")
         arbitrate("_v3m_rrj5plm", "geo_v4ntrj5pbsrng_d_vw")
         if run("molmo", "geo/molmo_ground.py", models=("molmo",), outputs=("geo/out/molmoground_val.jsonl",)):
@@ -383,7 +393,7 @@ def run_chain(root, config):
         require(run("mover_masks", "geo/sam2_movers.py", ("--split", "val"), models=("sam2",),
                     outputs=("geo/out/movertracks_val.json",)))
         for source, dest in (("v2mo", "v2mv"), ("v3ntmo", "v3ntmv")):
-            require(run(f"patch_{dest}", "geo/patch_movers.py", ("--src", source, "--out", dest),
+            require(run(f"patch_{dest}", "geo/patch_movers.py", ("--split", "val", "--src", source, "--out", dest),
                         flags={"PM_SAMECLASS_SKIP": "0"}, outputs=(V1 + "_" + dest,)))
         if not run("sa2va", "geo/sa2va_track.py", ("--keys", "first", "--out", "_first"), models=("sa2va",),
                    outputs=("geo/out/sa2va_val_first.json",)):

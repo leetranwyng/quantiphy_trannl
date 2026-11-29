@@ -8,12 +8,14 @@ import os
 import random
 import time
 import uuid
+from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
 CURRENT_VIDEO = None
+VIDEO_TOKEN_BUDGETS = (3072, 1536, 768)
 
 
 def identify(video_id):
@@ -91,13 +93,14 @@ class SamplingParams(SimpleNamespace):
 
 
 class Qwen:
-    """Small adapter preserving upstream prompts, media order and retry decisions."""
+    """Preserve upstream prompts and frame order while bounding video prefill memory."""
 
     def __init__(self, model, **config):
         import torch
         from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
 
         self.config = config
+        self._video_frames = None
         self._video_blob_cache = {}
         self.processor = AutoProcessor.from_pretrained(model, local_files_only=True)
         self.model = Qwen3VLForConditionalGeneration.from_pretrained(
@@ -108,61 +111,98 @@ class Qwen:
         ).eval()
 
     def generate(self, requests, sampling, use_tqdm=False):
-        from dataclasses import fields
+        import torch
+
+        results = []
+        for request in requests:
+            media = {} if isinstance(request, str) else request.get("multi_modal_data", {})
+            budgets = VIDEO_TOKEN_BUDGETS if media.get("video") else (None,)
+            for i, budget in enumerate(budgets):
+                try:
+                    result = self._generate_request(request, media, sampling, budget)
+                except torch.cuda.OutOfMemoryError:
+                    if i + 1 == len(budgets):
+                        raise
+                    print(f"Qwen video CUDA out of memory with a {budget}-token budget. "
+                          f"Retrying with {budgets[i + 1]}.", flush=True)
+                else:
+                    results.append(result)
+                    break
+                # Release the failed forward's tensors after leaving the exception handler.
+                torch.cuda.empty_cache()
+        return results
+
+    def _generate_request(self, request, media, sampling, video_budget):
         import torch
         from transformers.video_utils import VideoMetadata
 
-        allowed_video_meta = {f.name for f in fields(VideoMetadata)}
-        results = []
-        for request in requests:
-            started = time.time()
-            prompt = request if isinstance(request, str) else request["prompt"]
-            media = {} if isinstance(request, str) else request.get("multi_modal_data", {})
-            context = {} if isinstance(request, str) else request.get("trace_context", {})
-            kwargs = {"text": [prompt], "return_tensors": "pt", "padding": True}
-            metadata = None
-            frames = None
-            if media.get("image") is not None:
-                kwargs["images"] = [media["image"]]
-            if media.get("video"):
-                frames, metadata = media["video"][0]
-                if isinstance(metadata, dict):
-                    do_sample_frames = bool(metadata.get("do_sample_frames", False))
-                    clean_metadata = {k: v for k, v in metadata.items() if k in allowed_video_meta}
-                else:
-                    do_sample_frames = False
-                    clean_metadata = metadata
-                kwargs.update(videos=[frames], video_metadata=[clean_metadata], do_sample_frames=do_sample_frames)
-            input_artifact = None
-            media_artifact = None
-            try:
-                batch = self.processor(**kwargs)
-                token_tensors = {k: batch[k] for k in batch if k not in ("pixel_values", "pixel_values_videos")}
-                input_artifact = blob(**token_tensors) if token_tensors else None
-                if "pixel_values_videos" in batch and frames is not None:
-                    cache_key = (id(frames), getattr(frames, "shape", None))
-                    if cache_key not in self._video_blob_cache:
-                        self._video_blob_cache = {cache_key: blob(pixel_values_videos=batch["pixel_values_videos"])}
-                    media_artifact = self._video_blob_cache[cache_key]
-                elif "pixel_values" in batch:
-                    media_artifact = blob(pixel_values=batch["pixel_values"])
-                target_device = getattr(self.model, "device", "cuda:0")
-                batch = batch.to(target_device)
-                limits = {"max_new_tokens": sampling.max_tokens, "do_sample": sampling.temperature > 0}
-                if limits["do_sample"]:
-                    limits.update(temperature=sampling.temperature, top_k=sampling.top_k, top_p=sampling.top_p)
-                    torch.manual_seed(sampling.seed)
-                with torch.inference_mode():
-                    generated = self.model.generate(**batch, **limits)
-                ids = generated[0][batch.input_ids.shape[1]:]
-                response = self.processor.decode(ids, skip_special_tokens=True)
-                log("generation", prompt=prompt, response=response, artifact=input_artifact,
-                    media_artifact=media_artifact, media_metadata=metadata, generation=vars(sampling),
-                    start=started, **context)
-                results.append(SimpleNamespace(outputs=[SimpleNamespace(text=response)],
-                                               prompt_token_ids=batch.input_ids[0].tolist()))
-            except Exception as exc:
-                log("generation_error", prompt=prompt, artifact=input_artifact, media_artifact=media_artifact,
-                    media_metadata=metadata, generation=vars(sampling), start=started, error=repr(exc), **context)
-                raise
-        return results
+        started = time.time()
+        prompt = request if isinstance(request, str) else request["prompt"]
+        context = {} if isinstance(request, str) else request.get("trace_context", {})
+        kwargs = {"text": [prompt], "return_tensors": "pt", "padding": True}
+        metadata = None
+        frames = None
+        if media.get("image") is not None:
+            kwargs["images"] = [media["image"]]
+        if media.get("video"):
+            frames, metadata = media["video"][0]
+            if isinstance(metadata, dict):
+                allowed = {f.name for f in fields(VideoMetadata)}
+                do_sample_frames = bool(metadata.get("do_sample_frames", False))
+                clean_metadata = {k: v for k, v in metadata.items() if k in allowed}
+            else:
+                do_sample_frames = False
+                clean_metadata = metadata
+            processor = self.processor.video_processor
+            # One LLM video token covers a temporal patch and a spatial merge block.
+            pixels_per_token = processor.temporal_patch_size * (processor.patch_size * processor.merge_size) ** 2
+            pixel_budget = min(video_budget * pixels_per_token, processor.size["longest_edge"])
+            video_kwargs = {
+                "video_metadata": [clean_metadata],
+                "do_sample_frames": do_sample_frames,
+                "size": {"shortest_edge": min(processor.size["shortest_edge"], pixel_budget),
+                         "longest_edge": pixel_budget},
+            }
+            if hasattr(processor, "cap_pixels_per_frame"):
+                # Transformers 5.18's per-frame path can override the total budget.
+                video_kwargs["cap_pixels_per_frame"] = False
+            kwargs.update(videos=[frames], videos_kwargs=video_kwargs)
+
+        event = {"prompt": prompt, "artifact": None, "media_artifact": None, "media_metadata": metadata,
+                 "generation": vars(sampling), "start": started, **context}
+        if video_budget is not None:
+            event["video_token_budget"] = video_budget
+        try:
+            batch = self.processor(**kwargs)
+            if video_budget is not None:
+                grid = batch["video_grid_thw"]
+                video_tokens = int(grid.prod(dim=-1).sum().item()) // processor.merge_size ** 2
+                event.update(video_tokens=video_tokens, video_grid_thw=grid.tolist())
+                if video_tokens > video_budget:
+                    raise ValueError(f"Qwen processor produced {video_tokens} video tokens, exceeding {video_budget}")
+            token_tensors = {k: batch[k] for k in batch if k not in ("pixel_values", "pixel_values_videos")}
+            event["artifact"] = blob(**token_tensors) if token_tensors else None
+            if "pixel_values_videos" in batch and frames is not None:
+                if frames is not self._video_frames:
+                    self._video_frames = frames
+                    self._video_blob_cache.clear()
+                if video_budget not in self._video_blob_cache:
+                    self._video_blob_cache[video_budget] = blob(pixel_values_videos=batch["pixel_values_videos"])
+                event["media_artifact"] = self._video_blob_cache[video_budget]
+            elif "pixel_values" in batch:
+                event["media_artifact"] = blob(pixel_values=batch["pixel_values"])
+            batch = batch.to(getattr(self.model, "device", "cuda:0"))
+            limits = {"max_new_tokens": sampling.max_tokens, "do_sample": sampling.temperature > 0}
+            if limits["do_sample"]:
+                limits.update(temperature=sampling.temperature, top_k=sampling.top_k, top_p=sampling.top_p)
+                torch.manual_seed(sampling.seed)
+            with torch.inference_mode():
+                generated = self.model.generate(**batch, **limits)
+            ids = generated[0][batch.input_ids.shape[1]:]
+            response = self.processor.decode(ids, skip_special_tokens=True)
+            log("generation", response=response, **event)
+            return SimpleNamespace(outputs=[SimpleNamespace(text=response)],
+                                   prompt_token_ids=batch.input_ids[0].tolist())
+        except Exception as exc:
+            log("generation_error", error=repr(exc), **event)
+            raise

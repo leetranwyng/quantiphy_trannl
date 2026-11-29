@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 
 from ..schema import UPSTREAM_DIR, fingerprint, read_json, sha256_file, utc_now_iso, write_json_atomic
 from ..workflow import _git_head_sha, _query_gpu_devices
-from . import data, report, worker
+from . import data, report, trace, worker
 
 PACKAGE = "solutions.iiixr.kaggle.three_d"
 ROOT = UPSTREAM_DIR.parents[2]
@@ -407,6 +407,7 @@ def main(argv=None):
                        "scope": args.scope, "shard": args.shard, "shards": args.shards, "mode": args.mode,
                        "models": MODELS if args.mode == "fresh" else {}, "third_party": THIRD_PARTY,
                        "molmo": args.molmo, "qwen_profile": "Transformers NF4 FP16 SDPA, one model per process",
+                       "qwen_video_token_budgets": list(trace.VIDEO_TOKEN_BUDGETS),
                        "command": shlex.join([sys.executable, "-m", f"{PACKAGE}.workflow", *sys.argv[1:]])}
     if bundle.is_file():
         cfg["source_bundle"] = read_json(bundle)
