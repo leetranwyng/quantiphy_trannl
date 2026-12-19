@@ -28,6 +28,9 @@ def normalize(path):
         raise ValueError('Duplicate question IDs')
     if df[['video_id','question','prior']].isna().any().any():
         raise ValueError('Missing question, video or physical prior')
+    df['video_id'] = df.video_id.str.strip()
+    if df.video_id.eq('').any():
+        raise ValueError('Empty video ID')
     df['category'] = df.inference_type.astype(str).str[0] + df.video_type.astype(str).str[1]
     # Extra diagnostic taxonomy. Official category remains authoritative.
     df['dimension']=df.video_type.astype(str).str[1]+'D'
@@ -57,14 +60,27 @@ def smoke_sample(df, limit=16, seed=42):
     return df.set_index('id').loc[chosen].reset_index()
 
 
-def resolve_videos(root):
+def video_index(files):
+    """Map canonical IDs to original paths, following CAW/IIIXR/JX resolution.
+
+    The official validation snapshot stores ' captured_0041x.mp4' (leading
+    space). Strip only the lookup key, never the actual Hub/download path.
+    Reject ambiguous canonical names instead of silently picking a video.
+    """
     paths = {}
-    for p in Path(root).rglob('*'):
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
-            if p.stem in paths:
-                raise ValueError(f'Ambiguous video basename: {p.stem}')
-            paths[p.stem] = p
+    for f in files:
+        p = Path(Path(f).name.strip())
+        if p.suffix.lower() not in VIDEO_EXTS:
+            continue
+        key = p.stem.strip()
+        if key in paths and paths[key] != f:
+            raise ValueError(f'Ambiguous video basename: {key!r}: {paths[key]!s}, {f!s}')
+        paths[key] = f
     return paths
+
+
+def resolve_videos(root):
+    return video_index(p for p in Path(root).rglob('*') if p.is_file())
 
 
 def fetch(split, dest, limit=None, seed=42, csv_name=None, metadata=None):
@@ -83,13 +99,7 @@ def fetch(split, dest, limit=None, seed=42, csv_name=None, metadata=None):
     download = lambda f: hf_hub_download(repo, f, repo_type='dataset', local_dir=dest)
     df = normalize(metadata or download(csv_name))
     selected = smoke_sample(df, limit, seed) if limit else df
-    video_files = {}
-    for f in files:
-        p = Path(f)
-        if p.suffix.lower() in VIDEO_EXTS:
-            if p.stem in video_files:
-                raise ValueError(f'Duplicate HF video file stem: {p.stem}')
-            video_files[p.stem] = f
+    video_files = video_index(files)
     missing = set(selected.video_id)-set(video_files)
     if missing:
         raise ValueError(f'No matching video files: {sorted(missing)[:20]}')

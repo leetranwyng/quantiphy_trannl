@@ -1,9 +1,13 @@
 import tempfile
 import unittest
+import json
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 import numpy as np
 import pandas as pd
-from qpe.data import normalize,smoke_sample
+from qpe.data import fetch,normalize,resolve_videos,smoke_sample,video_index
 from qpe.prompts import number
 from qpe.physics import fit_motion,solve,json_object
 from qpe.evaluate import evaluate
@@ -11,6 +15,41 @@ from qpe.rewards import reward_parts
 
 
 class CoreTests(unittest.TestCase):
+    def test_validation_video_index_matches_caw_snapshot(self):
+        root=Path(__file__).resolve().parents[1]
+        snapshot=json.loads((root/'code_as_world/kaggle/snapshots.json').read_text(encoding='utf-8'))
+        videos=video_index(snapshot['dataset']['files'])
+        self.assertEqual(len(videos),24)
+        self.assertEqual(videos['captured_0041x'],'validation_videos/ captured_0041x.mp4')
+        with self.assertRaisesRegex(ValueError,'Ambiguous video basename'):
+            video_index(['validation_videos/ captured_0041x.mp4','validation_videos/captured_0041x.mp4'])
+
+    def test_fetch_and_resolve_spaced_validation_video(self):
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d)
+            csv=d/'gt.csv'
+            pd.DataFrame({'id':[2915,2916],'video_id':['captured_0041x',' captured_0041x '],
+                'question':['size','displacement'],'ground_truth_prior':['5.21 m/s']*2,
+                'video_type':['V3MC']*2,'inference_type':['DS','DD']}).to_csv(csv,index=False)
+            actual='validation_videos/ captured_0041x.mp4'
+            downloads=[]
+            def fake_download(repo,filename,*,repo_type,local_dir):
+                self.assertEqual(repo,'PaulineLi/QuantiPhy-validation')
+                self.assertEqual(filename,actual)
+                downloads.append(filename)
+                dest=Path(local_dir)/filename
+                dest.parent.mkdir(parents=True,exist_ok=True)
+                dest.write_bytes(b'video fixture')
+                return str(dest)
+            hub=SimpleNamespace(HfApi=lambda:SimpleNamespace(list_repo_files=lambda *a,**kw:[actual]),
+                                hf_hub_download=fake_download)
+            dest=d/'data'
+            with patch.dict(sys.modules,{'huggingface_hub':hub}):
+                selected=fetch('validation',dest,limit=2,metadata=csv)
+            self.assertEqual(downloads,[actual])
+            self.assertEqual(normalize(selected).video_id.tolist(),['captured_0041x']*2)
+            self.assertEqual(resolve_videos(dest)['captured_0041x'],dest/actual)
+
     def test_parse(self):
         self.assertEqual(number('Work: 9.9 <answer>1.24</answer>'),1.24)
         self.assertIsNone(number('Maybe 25 m or 30 m'))
