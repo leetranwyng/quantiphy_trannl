@@ -10,6 +10,8 @@ Repository này tổ chức các lời giải và pipeline truy vết (intermedi
 | `solutions/iiixr/` (`upstream/` + `kaggle/`) | **IIIXR 2D Motion (`g_box`, 18 câu / 6 video) & 2D Static (`SS` + `DS`, 41 câu / 11 video)** — Tái hiện từ video + câu hỏi gốc, ghi đầy đủ trace từng bước (parse, GroundingDINO/OWLv2/Qwen3-VL-8B, SAM 2.1 mask/box/centroid/polygon, Scene Ruler, đo kích thước `size`/`dist2`/`orbitdiam` & động học DP segmentation), đối chiếu ba cột `cached_box`, `fresh_box`, `caw`. | **2D Motion (`g_box`):**<br/>`solutions/iiixr/kaggle/iiixr_box_sanity_t4.ipynb`<br/>`solutions/iiixr/kaggle/iiixr_box_full_t4.ipynb`<br/>**2D Static (`SS`+`DS`):**<br/>`solutions/iiixr/kaggle/iiixr_2d_static_sanity_t4.ipynb`<br/>`solutions/iiixr/kaggle/iiixr_2d_static_full_t4.ipynb`<br/>CLI: `python -m solutions.iiixr.kaggle.workflow {replay,sanity,full}` | Pin upstream `ec4bfc15e9d5...` qua Git subtree (`solutions/iiixr/upstream/`, lưu ý upstream chưa có file `LICENSE` riêng). Viewer phân tích lỗi riêng tại `run/index.html` trong `outputs/iiixr/<run_id>/`. |
 | `solutions/jx/`, `solutions/cookie/` | Quy ước thư mục dành sẵn cho các lần nhập tiếp theo (JX LoRA, Cookie `track_b`). | *(Chưa tạo thư mục cho đến khi nhập source/adapter thực tế)* | Giữ môi trường Python và process riêng cho từng đội để tránh xung đột thư viện. |
 
+| `qpe/`, `notebooks/qpe/` | Prior-conditioned physical experts: VST, reference-conditioned metric reasoning, IRIS native/latent transfer, optional QLoRA GRPO. | [Kaggle/Colab notebooks and instructions](notebooks/qpe/README.md) | Independent environment; run smoke notebooks first. |
+
 ### Lệnh chạy nhanh
 
 ```bash
