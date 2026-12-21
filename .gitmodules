@@ -1,0 +1,4 @@
+[submodule "solutions/physmind/upstream"]
+	path = solutions/physmind/upstream
+	url = https://github.com/leetranwyng/PhysMind.git
+	branch = quantiphy-local-qwen

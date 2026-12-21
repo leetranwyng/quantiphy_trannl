@@ -1,1 +1,1 @@
-"""Multi-solution namespace for QuantiPhy challenge reproductions."""
+"""Solution packages for QuantiPhy experiments."""

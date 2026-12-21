@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "parent_repo": {
+    "url": "https://github.com/leetranwyng/quantiphy_trannl.git",
+    "submodule_path": "solutions/physmind/upstream"
+  },
+  "physmind_fork": {
+    "url": "https://github.com/leetranwyng/PhysMind.git",
+    "branch": "quantiphy-local-qwen",
+    "commit_sha": "d6bb32879ed67d3a981a68c985f465306534c21d",
+    "upstream_url": "https://github.com/PIER-Lab/PhysMind.git",
+    "upstream_base_sha": "f4e87cb2985a8ee5e037913e71be8a8eac7241d6",
+    "upstream_license_audit": {
+      "status": "NO_ROOT_LICENSE_FILE_IN_UPSTREAM_AT_PINNED_SHA",
+      "audited_sha": "f4e87cb2985a8ee5e037913e71be8a8eac7241d6",
+      "note": "PIER-Lab/PhysMind has no root LICENSE, COPYING, or NOTICE file at this commit; do not assign the parent repository license to PhysMind."
+    }
+  },
+  "third_party_submodules": [
+    {
+      "path": "third_party/FoundationPose",
+      "url": "https://github.com/ccyydd/FoundationPose.git",
+      "commit_sha": "b06d8c538e163d10055f05e9f8e4edeb0f27dafd"
+    },
+    {
+      "path": "third_party/GeoCalib",
+      "url": "https://github.com/cvg/GeoCalib.git",
+      "commit_sha": "982f625d822fbb2b50c65d123fd1362a5c01ec2c"
+    },
+    {
+      "path": "third_party/MoGe",
+      "url": "https://github.com/microsoft/MoGe.git",
+      "commit_sha": "07444410f1e33f402353b99d6ccd26bd31e469e8"
+    },
+    {
+      "path": "third_party/Video-Depth-Anything",
+      "url": "https://github.com/DepthAnything/Video-Depth-Anything.git",
+      "commit_sha": "4f5ae23172ba60fd7bc11ef671cca678842c7072"
+    },
+    {
+      "path": "third_party/sam-3d-objects",
+      "url": "https://github.com/facebookresearch/sam-3d-objects.git",
+      "commit_sha": "f91db411c50efee93d8db7aeb323885650f6f722"
+    },
+    {
+      "path": "third_party/sam3",
+      "url": "https://github.com/facebookresearch/sam3.git",
+      "commit_sha": "c3a42ff67487eb489f74dce7a747477324734e44"
+    }
+  ],
+  "local_vlm": {
+    "provider": "local_qwen",
+    "model_id": "Qwen/Qwen3.5-9B",
+    "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "dtype": "bfloat16",
+    "num_frames_direct_video": 8,
+    "max_output_tokens": 4096,
+    "do_sample": false,
+    "enable_thinking": false
+  },
+  "runtime_pins": {
+    "moge2_model": "microsoft/moge-2-vitl-normal",
+    "qwen_torch": "2.7.1",
+    "qwen_torchvision": "0.22.1",
+    "qwen_transformers": "5.5.0",
+    "cuda_wheel_index": "https://download.pytorch.org/whl/cu126",
+    "pytorch3d_rev": "75ebeeaea0908c5527e7b1e305fbc7681382db47",
+    "gsplat_rev": "2323de5905d5e90e035f792fe65bad0fedd413e7",
+    "utils3d_rev": "3fab839f0be9931dac7c8488eb0e1600c236e183",
+    "pipeline_rev": "866f059d2a05cde05e4a52211ec5051fd5f276d6",
+    "kaolin_version": "0.18.0",
+    "flash_attn_version": "2.8.2",
+    "blender_version": "4.2.11"
+  },
+  "baseline_08b": {
+    "notebook": "notebooks/qpe/08b_physmind_qwen35_9b_colab.ipynb",
+    "archive": "notebooks_results/physmind/physmind_qwen_10000_zy6k0uxo.zip",
+    "diagnostic_html": "visualization/PhysMind_10000_diagnostic.html",
+    "scene_id": 10000,
+    "frame_count": 128,
+    "sam3_track_count": 4,
+    "sam3_mask_count": 454,
+    "total_questions": 16,
+    "exact_correct": 10,
+    "direct_fallback_questions": 16,
+    "failed_stage": "sam3_video_track_labels"
+  }
+}
