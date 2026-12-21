@@ -8,6 +8,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
+from solutions.physmind.colab.download_weights import default_sam3_checkpoint_path
 from solutions.physmind.colab.manifest_utils import (
     classify_physmind_run,
     load_manifest,
@@ -18,7 +19,12 @@ from solutions.physmind.colab.replay_t2 import (
     extract_and_remap_08b_track_inputs,
     run_t2_replay,
 )
-from solutions.physmind.colab.run_scene import package_and_verify_run
+from solutions.physmind.colab.run_scene import (
+    _collect_question_records,
+    build_local_qwen_runtime_env,
+    package_and_verify_run,
+    resolve_sam3_checkpoint_path,
+)
 from tools.physmind.reader import load_physmind_run
 from tools.physmind.review import render_diagnostic_html
 
@@ -415,6 +421,64 @@ class PhysMindIntegrationTest(unittest.TestCase):
             self.assertTrue(pkg["drive_zip"]["sha256_match"])
             reloaded = load_physmind_run(Path(pkg["local_zip"]["zip_path"]))
             self.assertEqual(reloaded["classification"]["classification"], "full_world_model_run")
+
+    def test_sam3_local_checkpoint_wiring_and_failure_error_tail_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pm_dir = tmp / "upstream"
+            pm_dir.mkdir(parents=True)
+            empty_cache = tmp / "hf_cache"
+            self.assertIsNone(resolve_sam3_checkpoint_path(pm_dir, hf_hub_cache=empty_cache))
+
+            # 1. Local data/models/sam3/sam3.pt takes priority and wires --checkpoint with zero HF_TOKEN
+            ckpt = default_sam3_checkpoint_path(pm_dir)
+            ckpt.parent.mkdir(parents=True, exist_ok=True)
+            ckpt.write_bytes(b"fake-sam3-weights")
+
+            resolved = resolve_sam3_checkpoint_path(pm_dir, hf_hub_cache=empty_cache)
+            self.assertEqual(resolved, ckpt)
+
+            env = build_local_qwen_runtime_env(
+                pm312_dir=tmp / "pm312",
+                cuda_dir=tmp / "cuda",
+                physmind_dir=pm_dir,
+                qwen_python="/usr/bin/python3",
+                qwen_model_path="/models/qwen",
+                trace_dir=tmp / "traces",
+            )
+            self.assertNotIn("HF_TOKEN", env)
+            self.assertEqual(env["PHYSMIND_SAM3_CHECKPOINT"], str(ckpt))
+            self.assertIn("scripts.world_model.run_sam3_video_tracks", env["PHYSMIND_SAM3_VIDEO_TRACKS_CMD"])
+            self.assertIn("--checkpoint", env["PHYSMIND_SAM3_VIDEO_TRACKS_CMD"])
+            self.assertIn("sam3.pt", env["PHYSMIND_SAM3_VIDEO_TRACKS_CMD"])
+
+            # 2. _collect_question_records surfaces root failure tail even when long warning headers precede it
+            run_dir = tmp / "run_failed"
+            fa_dir = run_dir / "artifacts" / "scene_10000" / "question_0" / "artifact-based-answering" / "final_answer"
+            fa_dir.mkdir(parents=True)
+            long_error = ("FutureWarning: noisy warning\n" * 120) + "GatedRepoError: 401 Client Error for facebook/sam3"
+            (fa_dir / "final_answer.json").write_text(
+                json.dumps(
+                    {
+                        "scene_index": 10000,
+                        "question_id": 0,
+                        "question_type": "descriptive",
+                        "backend": "answer.direct_fallback_blocked",
+                        "status": "error",
+                        "direct_fallback_blocked_by_policy": True,
+                        "pipeline_failure": {
+                            "failed_stage": "sam3_video_tracks",
+                            "error_message": long_error,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            records, failed_stage, failure_tail = _collect_question_records(run_dir)
+            self.assertEqual(len(records), 1)
+            self.assertEqual(failed_stage, "sam3_video_tracks")
+            self.assertIsNotNone(failure_tail)
+            self.assertIn("GatedRepoError: 401 Client Error for facebook/sam3", failure_tail)
 
 
 if __name__ == "__main__":

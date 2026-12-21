@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from solutions.physmind.colab.download_weights import default_sam3_checkpoint_path
 from solutions.physmind.colab.manifest_utils import (
     classify_physmind_run,
     load_manifest,
@@ -23,6 +24,30 @@ from solutions.physmind.colab.setup_env import (
     build_pm312_env_vars,
     run_logged_shell,
 )
+
+
+def resolve_sam3_checkpoint_path(
+    physmind_dir: Path,
+    *,
+    hf_hub_cache: Optional[Path] = None,
+) -> Optional[Path]:
+    """Locate local facebook/sam3 checkpoint (sam3.pt) so SAM 3 loads offline without HF_TOKEN."""
+    local_ckpt = default_sam3_checkpoint_path(physmind_dir)
+    if local_ckpt.is_file() and local_ckpt.stat().st_size > 0:
+        return local_ckpt
+
+    hub_cache = hf_hub_cache or (Path.home() / ".cache" / "huggingface" / "hub")
+    sam3_snapshots = hub_cache / "models--facebook--sam3" / "snapshots"
+    if sam3_snapshots.is_dir():
+        candidates = [
+            p
+            for p in sam3_snapshots.glob("*/sam3.pt")
+            if p.is_file() and p.stat().st_size > 0
+        ]
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return candidates[0]
+    return None
 
 
 def build_local_qwen_runtime_env(
@@ -39,6 +64,7 @@ def build_local_qwen_runtime_env(
     num_frames: int = 8,
     max_output_tokens: int = 4096,
     request_timeout: float = 300.0,
+    sam3_checkpoint_path: Optional[Path] = None,
 ) -> Dict[str, str]:
     env = build_pm312_env_vars(pm312_dir, cuda_dir)
     for key in SECRET_ENV_KEYS:
@@ -69,6 +95,12 @@ def build_local_qwen_runtime_env(
             "PHYSMIND_MOGE2_MODEL": "microsoft/moge-2-vitl-normal",
         }
     )
+    resolved_sam3 = sam3_checkpoint_path or resolve_sam3_checkpoint_path(physmind_dir)
+    if resolved_sam3 is not None:
+        env["PHYSMIND_SAM3_CHECKPOINT"] = str(resolved_sam3)
+        env["PHYSMIND_SAM3_VIDEO_TRACKS_CMD"] = (
+            f"python -m scripts.world_model.run_sam3_video_tracks --checkpoint {shlex.quote(str(resolved_sam3))}"
+        )
     return env
 
 
@@ -161,9 +193,12 @@ def sync_dir_to_drive(src_dir: Path, drive_dest_dir: Optional[Path]) -> Optional
     return str(drive_dest_dir)
 
 
-def _collect_question_records(run_dir: Path) -> tuple[List[Dict[str, Any]], Optional[str]]:
+def _collect_question_records(
+    run_dir: Path,
+) -> tuple[List[Dict[str, Any]], Optional[str], Optional[str]]:
     records: List[Dict[str, Any]] = []
     failed_stage: Optional[str] = None
+    failure_error: Optional[str] = None
     run_cfg_path = run_dir / "run_config.json"
     if run_cfg_path.is_file():
         rc = json.loads(run_cfg_path.read_text(encoding="utf-8"))
@@ -172,6 +207,9 @@ def _collect_question_records(run_dir: Path) -> tuple[List[Dict[str, Any]], Opti
             first_failure = next(iter(wm_failures.values()))
             if isinstance(first_failure, dict):
                 failed_stage = first_failure.get("failed_stage")
+                raw_err = first_failure.get("error_message") or first_failure.get("message")
+                if raw_err:
+                    failure_error = str(raw_err)
 
     for fa_path in sorted(run_dir.glob("artifacts/scene_*/question_*/artifact-based-answering/final_answer/final_answer.json")):
         payload = json.loads(fa_path.read_text(encoding="utf-8"))
@@ -189,9 +227,31 @@ def _collect_question_records(run_dir: Path) -> tuple[List[Dict[str, Any]], Opti
                 "failed_stage": payload.get("failed_stage"),
             }
         )
-        if not failed_stage and isinstance(payload.get("pipeline_failure"), dict):
-            failed_stage = payload["pipeline_failure"].get("failed_stage")
-    return records, failed_stage
+        pf = payload.get("pipeline_failure")
+        if isinstance(pf, dict):
+            if not failed_stage:
+                failed_stage = pf.get("failed_stage")
+            if not failure_error:
+                raw_err = pf.get("error_message") or pf.get("message")
+                if raw_err:
+                    failure_error = str(raw_err)
+
+    if failed_stage and not failure_error:
+        for stage_json in sorted(run_dir.glob(f"artifacts/scene_*/world-modeling/*/{failed_stage}/{failed_stage}.json")):
+            try:
+                sp = json.loads(stage_json.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            raw_err = sp.get("error_message") or sp.get("message")
+            if raw_err:
+                failure_error = str(raw_err)
+                break
+
+    if failure_error:
+        failure_error = failure_error.strip()
+        if len(failure_error) > 2000:
+            failure_error = "...<truncated head>...\n" + failure_error[-2000:]
+    return records, failed_stage, failure_error
 
 
 def package_and_verify_run(
@@ -335,6 +395,15 @@ def execute_08c_mode(
     if dataset_root is None:
         raise ValueError("dataset_root is required for t3_subset and t4_full modes.")
 
+    sam3_ckpt = resolve_sam3_checkpoint_path(physmind_dir)
+    if sam3_ckpt is None:
+        raise FileNotFoundError(
+            f"Missing local SAM 3 checkpoint ({default_sam3_checkpoint_path(physmind_dir)}). "
+            "Re-run Cell 5 (download_all_weights) with HF_TOKEN in Colab Secrets so facebook/sam3 "
+            "(sam3.pt + config.json) is cached locally before offline inference."
+        )
+    result_bundle["sam3_checkpoint_path"] = str(sam3_ckpt)
+
     question_types = (
         "predictive,counterfactual"
         if mode == "t3_subset"
@@ -354,6 +423,7 @@ def execute_08c_mode(
         num_frames=int(vlm["num_frames_direct_video"]),
         max_output_tokens=int(vlm["max_output_tokens"]),
         request_timeout=300.0,
+        sam3_checkpoint_path=sam3_ckpt,
     )
 
     flags = [
@@ -425,12 +495,17 @@ def execute_08c_mode(
         # Classify latest run
         if copied_runs:
             latest_run = Path(copied_runs[-1])
-            q_records, wm_failed_stage = _collect_question_records(latest_run)
+            q_records, wm_failed_stage, wm_failure_tail = _collect_question_records(latest_run)
             classification = classify_physmind_run(
                 question_records=q_records,
                 world_modeling_failed_stage=wm_failed_stage,
             )
             result_bundle["run_classification"] = classification
+            if wm_failed_stage or wm_failure_tail:
+                result_bundle["world_modeling_failure"] = {
+                    "failed_stage": wm_failed_stage,
+                    "error_tail": wm_failure_tail,
+                }
             metrics_file = latest_run / "metrics.json"
             if metrics_file.is_file():
                 result_bundle["metrics"] = json.loads(metrics_file.read_text(encoding="utf-8"))

@@ -19,6 +19,10 @@ GATED_HF_REPOS = (
 )
 
 
+def default_sam3_checkpoint_path(physmind_dir: Path) -> Path:
+    return physmind_dir / "data" / "models" / "sam3" / "sam3.pt"
+
+
 def verify_gated_hf_access(hf_token: str) -> Dict[str, int]:
     if not hf_token or not hf_token.strip():
         raise ValueError(
@@ -75,7 +79,14 @@ def download_all_weights(
             mkdir -p third_party/sam-3d-objects/checkpoints/hf
             cp -alf third_party/sam-3d-objects/checkpoints/repository/checkpoints/. third_party/sam-3d-objects/checkpoints/hf/
         fi
-        # Warm SAM3 checkpoint download while HF_TOKEN is available
+        # Download gated SAM 3 checkpoint locally while HF_TOKEN is available
+        # (kept under gitignored data/models/sam3/ so submodules stay clean and inference needs no HF_TOKEN)
+        mkdir -p data/models/sam3
+        if [ ! -s data/models/sam3/sam3.pt ]; then
+            hf download facebook/sam3 config.json sam3.pt \
+              --local-dir data/models/sam3
+        fi
+        test -s data/models/sam3/sam3.pt
         python -c "from sam3.model_builder import build_sam3_video_predictor; print('SAM3 builder import OK')"
         """,
         name="09_download_hf_weights",
@@ -117,6 +128,7 @@ def download_all_weights(
         "moge2_model": moge2_model,
         "foundationpose_weights_dir": str(fp_weights_dir),
         "sam3d_checkpoints_dir": str(physmind_dir / "third_party" / "sam-3d-objects" / "checkpoints" / "hf"),
+        "sam3_checkpoint_path": str(default_sam3_checkpoint_path(physmind_dir)),
     }
 
 
