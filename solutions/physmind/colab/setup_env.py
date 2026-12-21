@@ -80,7 +80,7 @@ def run_logged_shell(
     return log_path
 
 
-def find_cuda_12_toolkit() -> Path:
+def find_cuda_12_toolkit() -> Optional[Path]:
     candidates = [
         Path("/usr/local/cuda-12.6"),
         *sorted(Path("/usr/local").glob("cuda-12.*")),
@@ -96,10 +96,48 @@ def find_cuda_12_toolkit() -> Path:
             continue
         if "release 12." in ver:
             return candidate
-    raise RuntimeError(
-        "CUDA 12 toolkit (nvcc) not found under /usr/local/cuda*. "
-        "Select a Colab A100 runtime with CUDA 12.6 toolkit."
+    return None
+
+
+def ensure_cuda_12_toolkit(*, cache_dir: Path, log_dir: Path) -> Path:
+    """Return an existing CUDA 12.x toolkit or install CUDA 12.6 compiler/headers alongside CUDA 13."""
+    existing = find_cuda_12_toolkit()
+    if existing is not None:
+        return existing
+
+    print(
+        "[cuda-12.6] Preinstalled CUDA 12 toolkit not found (Colab default runtime is likely CUDA 13.0). "
+        "Installing cuda-minimal-build-12-6 + cuda-libraries-dev-12-6 into /usr/local/cuda-12.6...",
+        flush=True,
     )
+    run_logged_shell(
+        """
+        . /etc/os-release
+        DISTRO="ubuntu2404"
+        if [ "${VERSION_ID:-24.04}" = "22.04" ]; then
+            DISTRO="ubuntu2204"
+        fi
+        KEYRING="cuda-keyring_1.1-1_all.deb"
+        curl -fL --retry 3 "https://developer.download.nvidia.com/compute/cuda/repos/${DISTRO}/x86_64/${KEYRING}" -o "${KEYRING}"
+        dpkg -i "${KEYRING}"
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            cuda-minimal-build-12-6 \
+            cuda-libraries-dev-12-6 \
+            cuda-nvtx-12-6
+        /usr/local/cuda-12.6/bin/nvcc --version
+        """,
+        name="03b_install_cuda126_toolkit",
+        cwd=cache_dir,
+        log_dir=log_dir,
+    )
+    installed = find_cuda_12_toolkit()
+    if installed is None:
+        raise RuntimeError(
+            "Failed to locate CUDA 12 toolkit (nvcc) even after installing cuda-minimal-build-12-6. "
+            "In Colab, try Runtime -> Change runtime type -> Runtime version -> Fallback (CUDA 12.6)."
+        )
+    return installed
 
 
 def install_system_packages(*, log_dir: Path, work_dir: Path) -> None:
@@ -206,6 +244,8 @@ def build_pm312_env_vars(pm312_dir: Path, cuda_dir: Path) -> Dict[str, str]:
             "CMAKE_BUILD_PARALLEL_LEVEL": "1",
             "CFLAGS": "-O1 -g0",
             "CXXFLAGS": "-O1 -g0",
+            "XFORMERS_IGNORE_FLASH_VERSION_CHECK": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
             "PYTHONUNBUFFERED": "1",
         }
     )
@@ -239,7 +279,7 @@ def setup_pm312_env_and_extensions(
     """Create pm312 venv, install PhysMind dependencies, CUDA extensions, PyTorch3D KNN, FoundationPose, Blender."""
     cfg = manifest or load_manifest()
     pins = cfg["runtime_pins"]
-    cuda_dir = find_cuda_12_toolkit()
+    cuda_dir = ensure_cuda_12_toolkit(cache_dir=cache_dir, log_dir=log_dir)
     pm312_dir = cache_dir / "pm312"
     pm_py = pm312_dir / "bin" / "python"
     marker = cache_dir / "pm312_extensions_ok.json"
